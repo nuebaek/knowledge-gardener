@@ -27,29 +27,19 @@ class _Structured:
 
 
 class _TurnResults:
-    """with_structured_output(RubricResult)이 돌려주는 러너 — study_turn(판정+다음질문 1회 호출)용.
+    """with_structured_output(RubricResult)이 돌려주는 러너 — study_turn(판정 1회 호출)용.
+    verdict는 순서대로 소비한다(마지막은 반복). 질문 문장은 decide()가 코드로 만든다."""
 
-    verdict는 순서대로 소비하고(마지막은 반복), next_question은 프롬프트에 담긴 next_topic을
-    그대로 반영해 만든다 — "다음 질문이 실제로 다음 토픽에 대해 나오는지"까지 검증하기 위해서다.
-    """
-
-    def __init__(self, verdicts, recall_topics):
+    def __init__(self, verdicts):
         self.verdicts = list(verdicts)
-        self.recall_topics = recall_topics  # FakeLLM과 공유 — 질문이 나간 토픽을 순서대로 기록
 
     def invoke(self, messages):
-        next_topic = messages[-1].content.split("\n", 1)[0].removeprefix("next_topic: ").strip()
-        next_question = None
-        if next_topic != "none":
-            self.recall_topics.append(next_topic)
-            next_question = f"[인출] {next_topic}?"
         verdict = self.verdicts.pop(0) if len(self.verdicts) > 1 else self.verdicts[0]
         # verdict 라벨을 같은 결과가 나오는 루브릭 관찰값으로 바꾼다(깊이 4 = 통과).
         score = 0 if verdict == "skip" else 2
         dims = {k: DimScore(evidence="", score=score if k in ("definition", "mechanism") else 0)
                 for k in ("definition", "mechanism", "application", "connection")}
-        return RubricResult(skipped=verdict == "skip", hedged=verdict == "partial",
-                            next_topic_question=next_question, **dims)
+        return RubricResult(skipped=verdict == "skip", hedged=verdict == "partial", **dims)
 
 
 class FakeLLM:
@@ -82,14 +72,14 @@ class FakeLLM:
                 self._topic_list_runner = _Structured(queue)
             return self._topic_list_runner
         if schema is RubricResult:
-            return _TurnResults(self.verdicts, self.recall_topics)
+            return _TurnResults(self.verdicts)
         raise AssertionError(f"예상하지 못한 스키마: {schema}")
 
     def invoke(self, messages):
         last_content = messages[-1].content if messages else ""
 
         # write_daily가 세션을 열 때 첫 질문(generate_recall_question)만 이 경로를 탄다.
-        # 턴2 이후 질문은 with_structured_output(RubricResult)에서 나온다.
+        # 턴2 이후 질문은 decide()의 템플릿에서 나온다.
         if isinstance(last_content, str) and "Ask about this topic:" in last_content:
             topic = last_content.rsplit("Ask about this topic:", 1)[-1].strip()
             self.recall_topics.append(topic)
@@ -199,7 +189,7 @@ def test_session_completes_and_reports_exactly_one_saved_document(graph_env):
     converse(graph, "오늘 도커 공부했어", "t2")
     converse(graph, "이 주제로 시작", "t2")
     mid = converse(graph, "변경 없는 층을 재사용해서 빌드가 빨라져", "t2")
-    assert mid.answer == "[인출] bind-mount?"       # 두 번째 토픽으로 넘어간다
+    assert "bind-mount" in mid.answer              # 두 번째 토픽으로 넘어간다
     assert mid.saved_documents == []
 
     confirm = converse(graph, "호스트 디렉터리를 컨테이너에 그대로 붙이는 것", "t2")
@@ -280,11 +270,13 @@ def test_answered_topic_is_not_asked_again(graph_env):
                             tool_plan={"오늘": ("write_daily", {})})
 
     converse(graph, "오늘 도커 공부했어", "t4")
-    converse(graph, "이 주제로 시작", "t4")
-    converse(graph, "변경 없는 층 재사용", "t4")
-    converse(graph, "호스트 디렉터리 연결", "t4")
+    first = converse(graph, "이 주제로 시작", "t4")
+    second = converse(graph, "변경 없는 층 재사용", "t4")
+    last = converse(graph, "호스트 디렉터리 연결", "t4")
 
-    assert fake.recall_topics == ["레이어 캐시", "bind-mount"]  # 각 토픽 정확히 한 번
+    assert first.answer == "[인출] 레이어 캐시?"
+    assert "bind-mount" in second.answer and "레이어 캐시" not in second.answer
+    assert last.answer == FINALIZE_CONFIRM_MESSAGE  # 다 다뤘으면 다시 묻지 않고 마무리 확인
 
 
 # ---------------- 저장/비저장 툴의 응답 형태 ----------------
