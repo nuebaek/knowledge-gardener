@@ -77,14 +77,13 @@ from app.schemas.rag import DimScore, RubricResult  # noqa: E402
 from app.rag.nodes import FINALIZE_CONFIRM_MESSAGE, make_study_node  # noqa: E402
 
 
-def _rubric(depth=(2, 2, 0, 0), hedged=False, skipped=False, follow_up=None, next_topic_question=None):
+def _rubric(depth=(2, 2, 0, 0), hedged=False, skipped=False):
     """judge LLM의 관찰 결과. depth=(정의, 원리, 적용, 연결). 기본값은 확신 있고 깊이 4(통과)."""
     d, m, a, c = (0, 0, 0, 0) if skipped else depth
     return RubricResult(
         skipped=skipped, hedged=hedged,
         definition=DimScore(evidence="", score=d), mechanism=DimScore(evidence="", score=m),
         application=DimScore(evidence="", score=a), connection=DimScore(evidence="", score=c),
-        follow_up=follow_up, next_topic_question=next_topic_question,
     )
 
 
@@ -106,8 +105,8 @@ def _study_node_with_sequence(rubrics: list[RubricResult]):
 
 
 def test_study_node_records_answer_and_asks_next_when_topics_remain():
-    """남은 토픽이 있으면: 현재 답을 answered로 옮기고, LLM이 낸 다음 질문을 messages에 붙인다."""
-    study_node = _study_node_with(_rubric(next_topic_question="bind-mount는 네 말로 뭐야?"))
+    """남은 토픽이 있으면: 현재 답을 answered로 옮기고, 다음 토픽 질문을 messages에 붙인다."""
+    study_node = _study_node_with(_rubric())
     state = {"messages": [HumanMessage("변경 없는 층 재사용")],
              "pending": ["레이어 캐시", "bind-mount"], "answered": [], "seedlings": []}
 
@@ -115,7 +114,7 @@ def test_study_node_records_answer_and_asks_next_when_topics_remain():
 
     assert out["pending"] == ["bind-mount"]                          # 현재 토픽 빠짐
     assert out["answered"] == [{"topic": "레이어 캐시", "explanation": "변경 없는 층 재사용"}]
-    assert out["messages"][0].content == "bind-mount는 네 말로 뭐야?"  # 다음 질문 붙음
+    assert "bind-mount" in out["messages"][0].content               # 다음 토픽 질문 붙음
 
 
 def test_study_node_asks_finalize_confirmation_on_last_topic():
@@ -138,7 +137,7 @@ def test_study_node_stays_on_topic_without_touching_pending_when_deepening():
     """stay_on_topic=True면: pending/answered/seedlings는 안 건드리고 버퍼(current_explanation)만 쌓는다.
     (건드리면 파고드는 도중에 토픽이 끝난 걸로 잘못 기록되는 버그가 된다.)"""
     study_node = _study_node_with(
-        _rubric(depth=(1, 1, 0, 0), follow_up="prefill이랑 decode는 뭐가 달라?")  # 깊이 2 < 4 → 꼬리질문
+        _rubric(depth=(1, 1, 0, 0))  # 깊이 2 < 4 → 꼬리질문
     )
     state = {"messages": [HumanMessage("추론은 prefill과 decode로 나뉘어")],
              "pending": ["LLM Inference"], "answered": [], "seedlings": []}
@@ -147,7 +146,7 @@ def test_study_node_stays_on_topic_without_touching_pending_when_deepening():
 
     assert "pending" not in out and "answered" not in out and "seedlings" not in out
     assert out["current_explanation"] == "추론은 prefill과 decode로 나뉘어"
-    assert out["messages"][0].content == "prefill이랑 decode는 뭐가 달라?"
+    assert out["messages"][0].content.startswith("LLM Inference 얘기를 조금 더 해보자.")
     assert out["followups"] == 1
 
 
@@ -155,7 +154,7 @@ def test_study_node_accumulates_explanation_across_deepen_then_resolve():
     """파고들기 라운드의 원문이 최종 기록에서 안 사라지고, 다음 라운드 답과 이어 붙어 기록된다
     (표현 그대로 원칙 — 첫 라운드 원문을 버리면 안 됨)."""
     study_node = _study_node_with_sequence([
-        _rubric(depth=(1, 1, 0, 0), follow_up="prefill이랑 decode는 뭐가 달라?"),
+        _rubric(depth=(1, 1, 0, 0)),
         _rubric(depth=(2, 2, 0, 1)),
     ])
     state = {"messages": [HumanMessage("추론은 prefill과 decode로 나뉘어")],
@@ -181,7 +180,7 @@ def test_study_node_accumulates_explanation_across_deepen_then_resolve():
 def test_study_node_stops_following_up_at_cap_and_records_weak_dims():
     """꼬리질문 상한(2회)에 닿으면 더 묻지 않고 🌱로 넘기며, 약한 항목을 함께 남긴다
     (상한이 없으면 judge가 계속 얕다고 할 때 같은 토픽에서 무한 질문)."""
-    study_node = _study_node_with(_rubric(depth=(1, 0, 1, 0), follow_up="왜 그렇게 동작해?"))
+    study_node = _study_node_with(_rubric(depth=(1, 0, 1, 0)))
     state = {"messages": [HumanMessage("세 번째 시도")], "pending": ["Docker"],
              "answered": [], "seedlings": [], "current_explanation": "첫 시도\n두 번째 시도", "followups": 2}
 

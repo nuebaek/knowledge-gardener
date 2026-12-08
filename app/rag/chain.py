@@ -40,31 +40,76 @@ PASS_DEPTH = int(os.getenv("PASS_DEPTH", "4"))
 MAX_FOLLOWUPS = 2  # 같은 토픽 꼬리질문 상한 — 없으면 judge가 계속 얕다고 할 때 무한 질문
 
 
-def decide(r: RubricResult, followups: int, has_next: bool) -> TurnResult:
-    """LLM은 관찰만, 판정은 여기서. verdict=태도, passed=깊이, stay_on_topic=꼬리질문 여부."""
-    next_q = r.next_topic_question if has_next else None
+# 질문 문장은 LLM이 쓰지 않는다 — 가장 약한 항목 + 사용자 원문 인용으로 코드가 만든다.
+# "사용자가 한 말만 쓴다"·"답을 흘리지 않는다"가 구조로 보장되고, judge 출력도 짧아진다.
+# (추론 끈 judge에 질문까지 쓰게 하면 새 용어를 꺼내거나 사용자 문장을 되돌려주는 게 관찰됨)
+FOLLOW_UP_ORDER = ("mechanism", "application", "connection", "definition")  # 동점이면 앞쪽을 묻는다
+FOLLOW_UP_ASK = {
+    "definition": "그게 정확히 뭔지 한 문장으로 정의해볼래?",
+    "mechanism": "그게 왜, 어떻게 그렇게 되는지 과정을 설명해볼래?",
+    "application": "그걸 실제로 언제, 어떤 상황에서 쓰는지 예를 들어볼래?",
+    "connection": "그걸 비슷한 다른 개념과 비교하면 뭐가 다른지 설명해볼래?",
+}
+OFF_TOPIC_ASK = "지금 설명은 {topic}보다는 다른 얘기 같아. {topic}에 대해 아는 대로 다시 설명해볼래?"
+NEXT_TOPIC_ASK = (
+    "좋아. 다음은 {topic}. 네 말로 설명해볼래?",
+    "이번엔 {topic}에 대해 기억나는 대로 설명해줄래?",
+    "다음으로 {topic}, 어떻게 이해했는지 말해볼래?",
+)
+QUOTE_MAX = 40
+
+
+def _quote(r: RubricResult, explanation: str) -> str | None:
+    """점수가 가장 높은 항목의 근거 인용 — 실제 설명에 있는 문장일 때만(지어낸 인용 차단)."""
+    flat = " ".join(explanation.split())
+    for d in sorted(DIMS, key=lambda d: -getattr(r, d).score):
+        q = " ".join(getattr(r, d).evidence.split()).strip("\"'“”")
+        if q and q in flat:
+            return q if len(q) <= QUOTE_MAX else q[:QUOTE_MAX].rstrip() + "…"
+    return None
+
+
+def follow_up_question(topic: str, dim: str, quote: str | None) -> str:
+    lead = f'방금 "{quote}"라고 했는데,' if quote else f"{topic} 얘기를 조금 더 해보자."
+    return f"{lead} {FOLLOW_UP_ASK[dim]}"
+
+
+def next_topic_question(topic: str | None) -> str | None:
+    return NEXT_TOPIC_ASK[len(topic) % len(NEXT_TOPIC_ASK)].format(topic=topic) if topic else None
+
+
+def decide(r: RubricResult, followups: int, topic: str, next_topic: str | None,
+           explanation: str = "") -> TurnResult:
+    """LLM은 관찰만, 판정과 질문은 여기서. verdict=태도, passed=깊이, stay_on_topic=꼬리질문 여부."""
+    next_q = next_topic_question(next_topic)
     if r.skipped:
         return TurnResult(verdict="skip", passed=False, next_question=next_q)
-    scores = {d: getattr(r, d).score for d in DIMS}
+    # 다른 개념을 설명했으면 깊이 점수는 이 토픽의 이해가 아니다 — 0으로 본다.
+    scores = {d: getattr(r, d).score if r.on_topic else 0 for d in DIMS}
     passed = sum(scores.values()) >= PASS_DEPTH
     verdict = "partial" if r.hedged else "explained"
-    if not passed and followups < MAX_FOLLOWUPS and r.follow_up:
-        return TurnResult(verdict=verdict, stay_on_topic=True, passed=False, next_question=r.follow_up)
     low = min(scores.values())
+    if not passed and followups < MAX_FOLLOWUPS:
+        if not r.on_topic:
+            q = OFF_TOPIC_ASK.format(topic=topic)
+        else:
+            dim = next(d for d in FOLLOW_UP_ORDER if scores[d] == low)
+            q = follow_up_question(topic, dim, _quote(r, explanation))
+        return TurnResult(verdict=verdict, stay_on_topic=True, passed=False, next_question=q)
     weak = [d for d, s in scores.items() if s == low] if low < 2 else []
     return TurnResult(verdict=verdict, passed=passed, weak=weak, next_question=next_q)
 
 
 def study_turn(llm, topic, next_topic, message, conversation, explanation=None, followups=0) -> TurnResult:
     judge = apply_fallback(llm, lambda m: m.with_structured_output(RubricResult))
+    explanation = explanation or message
     messages = TURN_PROMPT.invoke({
         "topic": topic,
-        "next_topic": next_topic or "none",
         "message": message,
-        "explanation": explanation or message,
+        "explanation": explanation,
         "conversation": conversation,
     }).to_messages()
-    return decide(judge.invoke(messages), followups, has_next=bool(next_topic))
+    return decide(judge.invoke(messages), followups, topic, next_topic, explanation)
 
 
 @lru_cache(maxsize=1)

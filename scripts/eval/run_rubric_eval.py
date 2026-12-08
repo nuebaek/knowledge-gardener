@@ -49,7 +49,7 @@ def make_llm(name: str):
 
 
 def observe(judge, case) -> RubricResult:
-    msgs = TURN_PROMPT.invoke({"topic": case["topic"], "next_topic": "none", "message": case["message"],
+    msgs = TURN_PROMPT.invoke({"topic": case["topic"], "message": case["message"],
                                "explanation": case["message"], "conversation": ""}).to_messages()
     return judge.invoke(msgs)
 
@@ -59,8 +59,9 @@ def run(name: str, k: int):
     judge = make_llm(name).with_structured_output(RubricResult)
     out_json = OUT_DIR / f"rubric_eval_runs_{name}.json"
     runs = json.loads(out_json.read_text(encoding="utf-8")) if out_json.exists() else {}
+    limit = int(os.getenv("EVAL_LIMIT", "0")) or len(cases)  # 무료 한도(50회/일) 안에서 일부만 돌릴 때
     for i, c in enumerate(cases, 1):
-        if c["id"] in runs:
+        if c["id"] in runs or i > limit:
             continue
         res = []
         for _ in range(k):
@@ -89,7 +90,7 @@ def summarize(run_):
         return None, None, None
     r = RubricResult(**run_["obs"])
     # followups를 크게 줘 꼬리질문 분기를 막고, 이 발화 하나로 내린 최종 판정을 본다.
-    t = decide(r, followups=10**6, has_next=False)
+    t = decide(r, followups=10**6, topic="", next_topic=None)
     return t.verdict, t.passed, {d: getattr(r, d).score for d in DIMS}
 
 
@@ -116,7 +117,7 @@ def report(name, k, cases, runs) -> str:
 
     L = [f"# 루브릭 judge 평가 ({name})", "",
          f"- 라벨 {len(cases)}건(rubric_labels.json), 케이스당 {k}회, 폴백 없음, PASS_DEPTH={PASS_DEPTH}",
-         f"- 실패로 제외 {len(cases) - len(scored)}건",
+         f"- 실행 {len(runs)}건 중 실패로 제외 {len(runs) - len(scored)}건",
          f"- 지연 평균 {sum(secs) / len(secs):.1f}s, 최대 {max(secs):.1f}s" if secs else "- 지연 없음", "",
          f"## 태도 정확도 **{ok}/{len(scored)} = {ok / len(scored):.1%}** (기준선: 기존 judge EXAONE 46/49 = 93.9%)", "",
          "| 사람\\judge | " + " | ".join(VERDICTS) + " |", "|---|---|---|---|"]

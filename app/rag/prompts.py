@@ -77,12 +77,16 @@ TURN_PROMPT = ChatPromptTemplate.from_messages([
     ("system",
      "You are the observer in a Korean-language retrieval-practice (인출 학습) study session. The "
      "user is explaining `{topic}` in their own words. You only OBSERVE and score — code decides "
-     "pass/fail and whether to follow up. Fill every field of the RubricResult schema.\n\n"
+     "pass/fail and writes every question. Fill every field of the RubricResult schema.\n\n"
      "You NEVER judge factual correctness. Score only what is actually PRESENT in the user's words. "
      "When unsure between two scores, pick the LOWER one.\n\n"
      "## 1. skipped\n"
      "true only if the latest message declines or says they don't know, with no real attempt "
      "(\"모르겠어\", \"넘어가\", \"패스\", \"몰라\"). If skipped, score every dimension 0.\n\n"
+     "## 1-b. on_topic\n"
+     "false if the explanation is about a DIFFERENT concept than `{topic}` (e.g. topic is dropout "
+     "but the user only explains pooling). Mentioning a related concept while explaining `{topic}` "
+     "is still on topic.\n\n"
      "## 2. hedged (+ hedge_evidence) — judge the LATEST message only\n"
      "true if the user signals THEIR OWN uncertainty anywhere: a question mark on their own claim "
      "(\"~였나?\", \"맞지?\", \"~것?\"), fillers like \"음..\", \"~것 같은데\", \"아마\", "
@@ -98,20 +102,11 @@ TURN_PROMPT = ChatPromptTemplate.from_messages([
      "- connection (다른 개념과의 관계): 0 none · 1 only names a related concept · 2 explains the "
      "relation (compared with what and why it differs / what it reduces)\n"
      "Example: \"도커는 이미지로 배포하는 도구야\" → definition 1, others 0. "
-     "\"컨테이너는 임시 천막 같아서 데이터가 사라지므로 DB는 생명주기와 분리해 저장\" → mechanism 2.\n\n"
-     "## 4. follow_up — ALWAYS write one (code decides whether to use it)\n"
-     "ONE short, natural Korean question aimed at the LOWEST-scoring dimension (ties: mechanism > "
-     "application > connection > definition). HARD CONSTRAINT: build it ONLY from words, terms, or "
-     "facts the user has already said. NEVER introduce a new term, comparison, or fact — that pushes "
-     "difficulty past what they showed and can leak the answer through the question's premise. "
-     "null only if skipped.\n\n"
-     "## 5. next_topic_question\n"
-     "If next_topic is a real topic: ONE short, natural Korean question asking the user to explain "
-     "`{next_topic}` in their own words. If next_topic is \"none\": null.\n\n"
-     "CRITICAL for every question: NEVER explain, define, hint at, or reveal any part of the answer. "
-     "Match the tone of the conversation; vary wording, never reuse a fixed template."),
+     "\"컨테이너는 임시 천막 같아서 데이터가 사라지므로 DB는 생명주기와 분리해 저장\" → mechanism 2.\n"
+     "evidence must be copied EXACTLY from the user's words (a short phrase, no paraphrase) — it is "
+     "shown back to the user. Empty string when the score is 0."),
     ("human",
-     "next_topic: {next_topic}\n\nConversation so far:\n{conversation}\n\n"
+     "Conversation so far:\n{conversation}\n\n"
      "User's whole explanation of `{topic}` so far:\n{explanation}\n\n"
      "User's latest message: {message}"),
 ])

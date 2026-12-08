@@ -14,16 +14,15 @@ class DimScore(BaseModel):
 
 
 class RubricResult(BaseModel):
-    """judge LLM의 관찰 결과. 판정(통과·꼬리질문 여부)은 chain.decide()가 코드로 내린다."""
+    """judge LLM의 관찰 결과. 판정과 질문 문장은 chain.decide()가 코드로 만든다."""
     skipped: bool = Field(description="모른다/패스 등 설명 시도 자체가 없음")
+    on_topic: bool = Field(True, description="설명이 topic에 대한 것인가. 다른 개념만 설명했으면 false")
     hedged: bool = Field(description="최신 발화에 스스로의 불확실성 표지(?, 음.., ~것 같은데, 들었어 등)가 있음")
     hedge_evidence: str = ""
     definition: DimScore
     mechanism: DimScore
     application: DimScore
     connection: DimScore
-    follow_up: str | None = Field(None, description="가장 약한 항목을 겨냥한 꼬리질문 1개")
-    next_topic_question: str | None = Field(None, description="next_topic 설명을 요청하는 질문")
 
 
 class TurnResult(BaseModel):
