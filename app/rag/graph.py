@@ -3,6 +3,7 @@ from langgraph.prebuilt import tools_condition, ToolNode
 from langgraph.checkpoint.memory import InMemorySaver
 from langchain_core.messages import ToolMessage
 
+from app.core.telemetry import instrument_node
 from app.rag.state import GraphState, StudySessionState
 from app.rag.chain import build_embeddings, build_llm, get_vectorstore, search_source_paths, build_bm25, load_split_docs, build_reranker
 from app.rag.nodes import make_nodes, make_agent_node, make_study_node
@@ -49,10 +50,10 @@ def build_rag_graph():
     )
 
     graph = StateGraph(GraphState)
-    graph.add_node("retrieve", retrieve_node)
-    graph.add_node("generate", generate_node)
-    graph.add_node("grade_docs", grade_docs_node)
-    graph.add_node("rewrite_query", rewrite_query_node)
+    graph.add_node("retrieve", instrument_node("retrieve", retrieve_node))
+    graph.add_node("generate", instrument_node("generate", generate_node))
+    graph.add_node("grade_docs", instrument_node("grade_docs", grade_docs_node))
+    graph.add_node("rewrite_query", instrument_node("rewrite_query", rewrite_query_node))
     graph.add_edge(START, "retrieve")
     graph.add_edge("retrieve", "grade_docs")
     graph.add_conditional_edges(
@@ -82,11 +83,11 @@ def build_agent_graph(llm=None, tools=None, checkpointer=None, search_sources=No
     study_node, finalize_node, confirm_finalize_node, confirm_topics_node = make_study_node(judge_llm, llm, search_sources)
 
     graph = StateGraph(StudySessionState)
-    graph.add_node("agent", agent_node)
-    graph.add_node("tools", ToolNode(tools))
-    graph.add_node("study", study_node)
-    graph.add_node("confirm_finalize", confirm_finalize_node)
-    graph.add_node("confirm_topics", confirm_topics_node)
+    graph.add_node("agent", instrument_node("agent", agent_node))
+    graph.add_node("tools", instrument_node("tools", ToolNode(tools)))
+    graph.add_node("study", instrument_node("study", study_node))
+    graph.add_node("confirm_finalize", instrument_node("confirm_finalize", confirm_finalize_node))
+    graph.add_node("confirm_topics", instrument_node("confirm_topics", confirm_topics_node))
 
     graph.add_conditional_edges(START, check_pending, {
         "agent": "agent", "study": "study",
