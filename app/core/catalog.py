@@ -12,36 +12,29 @@ BASE_DIR = PROJECT_ROOT
 DB_PATH = LIBRARY_DB
 _WRITER_TITLE_KEY = {"dailynote": "topic"}
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS documents (
-    source_path  TEXT PRIMARY KEY,
-    title        TEXT NOT NULL,
-    source_type  TEXT NOT NULL,
-    doc_type     TEXT NOT NULL,
-    content_hash TEXT NOT NULL,
-    char_count   INTEGER NOT NULL,
-    created_at   TEXT NOT NULL,
-    updated_at   TEXT NOT NULL,
-    indexed_at   TEXT
-);
+MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
 
-CREATE TABLE IF NOT EXISTS tags (
-    id   INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL UNIQUE
-);
 
-CREATE TABLE IF NOT EXISTS document_tags (
-    source_path TEXT NOT NULL REFERENCES documents(source_path) ON DELETE CASCADE,
-    tag_id      INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
-    PRIMARY KEY (source_path, tag_id)
-);
+def _migrate(conn: sqlite3.Connection) -> int:
+    """PRAGMA user_version + 번호순 SQL 파일. 이미 적용된 버전은 건너뛰므로 두 번 돌려도
+    no-op이다. 마이그레이션 도입 전에 생긴 DB는 user_version이 0인데 001의 테이블을 이미
+    갖고 있으므로, documents 존재를 보고 v1으로 스탬프만 하고 002부터 적용한다."""
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if version == 0 and conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'documents'"
+    ).fetchone():
+        version = 1
+        conn.execute("PRAGMA user_version = 1")
 
-CREATE INDEX IF NOT EXISTS idx_documents_doc_type ON documents(doc_type);
-
-CREATE VIRTUAL TABLE IF NOT EXISTS documents_fts USING fts5(
-    source_path UNINDEXED, title, body, tokenize='trigram'
-);
-"""
+    for path in sorted(MIGRATIONS_DIR.glob("[0-9]*.sql")):
+        target = int(path.name.split("_", 1)[0])
+        if target <= version:
+            continue
+        conn.executescript(path.read_text(encoding="utf-8"))
+        # PRAGMA는 바인딩을 못 받는다. target은 파일명에서 int()로 뽑은 값이라 안전하다.
+        conn.execute(f"PRAGMA user_version = {target}")
+        version = target
+    return version
 
 
 @contextmanager
@@ -49,8 +42,11 @@ def _connect():
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
+    # 백그라운드 작업과 요청 경로가 같은 DB에 동시에 쓴다 (설계 §4-4)
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA busy_timeout = 5000")
     conn.execute("PRAGMA foreign_keys = ON")
-    conn.executescript(_SCHEMA)
+    _migrate(conn)
     try:
         yield conn
         conn.commit()
