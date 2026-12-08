@@ -122,3 +122,42 @@ def test_concept_edges_방향_없음(catalog_db):
     with catalog._connect() as conn:
         conn.execute("INSERT INTO concept_edges (user_id, src_topic, dst_topic) VALUES (1, 2, 9)")
         assert conn.execute("SELECT COUNT(*) FROM concept_edges").fetchone()[0] == 1
+
+
+def test_실패한_마이그레이션은_전부_롤백(catalog_db, tmp_path, monkeypatch):
+    """파일 하나가 중간에 깨지면 그 파일의 변경과 user_version 올림이 함께 롤백된다.
+
+    롤백이 없으면 half_applied만 남고 버전은 그대로여서, 재실행이 '이미 있는 테이블'에
+    걸려 영구히 막힌다. 여기서는 001까지만 적용된 상태가 그대로 유지돼야 한다.
+    """
+    fake = tmp_path / "migrations"
+    fake.mkdir()
+    (fake / "001_baseline.sql").write_text(
+        (catalog.MIGRATIONS_DIR / "001_baseline.sql").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    (fake / "002_broken.sql").write_text(
+        "CREATE TABLE half_applied (x INTEGER);\n"
+        "ALTER TABLE 존재하지_않는_테이블 ADD COLUMN y INTEGER;\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(catalog, "MIGRATIONS_DIR", fake)
+
+    with pytest.raises(sqlite3.Error):
+        with catalog._connect():
+            pass
+
+    # 러너를 빼고 직접 열어서 확인 — _connect()는 다시 마이그레이션을 시도한다
+    conn = sqlite3.connect(catalog.DB_PATH)
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        assert "half_applied" not in tables
+        assert "documents" in tables  # 001은 살아 있다
+    finally:
+        conn.close()
+
+    # 깨진 파일을 고치면 그 자리에서 다시 적용된다 (ALTER가 중복 실행되지 않았으므로)
+    (fake / "002_broken.sql").write_text("CREATE TABLE 나중에_고침 (x INTEGER);\n", encoding="utf-8")
+    with catalog._connect() as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert "나중에_고침" in _tables(conn)

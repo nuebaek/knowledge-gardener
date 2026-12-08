@@ -18,7 +18,12 @@ MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
 def _migrate(conn: sqlite3.Connection) -> int:
     """PRAGMA user_version + 번호순 SQL 파일. 이미 적용된 버전은 건너뛰므로 두 번 돌려도
     no-op이다. 마이그레이션 도입 전에 생긴 DB는 user_version이 0인데 001의 테이블을 이미
-    갖고 있으므로, documents 존재를 보고 v1으로 스탬프만 하고 002부터 적용한다."""
+    갖고 있으므로, documents 존재를 보고 v1으로 스탬프만 하고 002부터 적용한다.
+
+    파일 하나와 그 user_version 올림은 **한 트랜잭션**이다. 중간에 실패하면 전부 롤백되고
+    버전도 안 올라가므로, 다시 돌리면 그 파일을 처음부터 다시 시도한다. 이게 없으면
+    executescript가 statement를 트랜잭션 없이 흘려서 절반만 적용된 DB에 버전은 그대로
+    남고, 재실행이 이미 적용된 ALTER TABLE에 걸려 영구히 막힌다."""
     version = conn.execute("PRAGMA user_version").fetchone()[0]
     if version == 0 and conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'documents'"
@@ -30,9 +35,13 @@ def _migrate(conn: sqlite3.Connection) -> int:
         target = int(path.name.split("_", 1)[0])
         if target <= version:
             continue
-        conn.executescript(path.read_text(encoding="utf-8"))
         # PRAGMA는 바인딩을 못 받는다. target은 파일명에서 int()로 뽑은 값이라 안전하다.
-        conn.execute(f"PRAGMA user_version = {target}")
+        script = f"BEGIN;\n{path.read_text(encoding='utf-8')}\nPRAGMA user_version = {target};\nCOMMIT;"
+        try:
+            conn.executescript(script)
+        except sqlite3.Error:
+            conn.rollback()  # 트랜잭션이 없으면 no-op
+            raise
         version = target
     return version
 
