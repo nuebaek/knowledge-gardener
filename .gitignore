@@ -86,3 +86,10 @@ docs/superpowers/
 .codex/
 docs/ai-sp/
 docs/archive/
+
+# 생성 이미지 산출물 — 로컬 도구 결과물, 레포엔 안 실음
+/generated_images/
+
+# 블라인드 평가 원자료 — 라벨 독립성 때문에 레포에 안 실음
+docs/2026-12-08-블라인드평가-20건/
+docs/2026-12-08-블라인드평가-20건.zip
