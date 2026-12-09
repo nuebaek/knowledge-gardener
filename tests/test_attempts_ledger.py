@@ -184,3 +184,34 @@ def test_없는_attempt를_가리키는_재판정은_조용히_끝난다(ledger)
     assert asyncio.run(jobs.run_once()) is True
     with catalog._connect() as conn:
         assert conn.execute("SELECT status FROM jobs").fetchone()[0] == "succeeded"
+
+
+# ---------------- 그래프 경로: thread_id · turn_id가 실제로 실린다 ----------------
+
+def test_그래프를_타면_실제_thread_id와_turn_id가_기록된다(ledger, isolated_writer, monkeypatch):
+    """계측 config로 내려온 턴 식별자가 원장에 그대로 들어가야, 체크포인트와 원장이
+    같은 턴을 가리킨다 — 재시작 복구가 그 짝에 달려 있다."""
+    from langchain_core.messages import AIMessage
+
+    from app.rag.graph import build_agent_graph
+    from app.rag.tools import make_tools
+    from app.services.rag_service import converse
+    from app.writer import writer
+    from tests.test_agent_graph import FakeLLM, _FakeQAGraph
+
+    monkeypatch.setattr(writer, "default_llm",
+                        lambda: type("E", (), {"invoke": lambda s, m: AIMessage("x")})())
+    fake = FakeLLM(topics=["레이어 캐시", "bind-mount"], verdicts=["explained"],
+                   tool_plan={"오늘": ("write_daily", {})})
+    graph = build_agent_graph(llm=fake, tools=make_tools(llm=fake, qa_graph=_FakeQAGraph()),
+                             judge_llm=fake, search_sources=lambda topic: [])
+
+    converse(graph, "오늘 도커 공부했어", "thread-abc")
+    converse(graph, "이 주제로 시작", "thread-abc")
+    converse(graph, "변경 없는 층을 재사용해서 빌드가 빨라져", "thread-abc")
+
+    row = attempts.get(1)
+    assert row["thread_id"] == "thread-abc"
+    assert row["turn_id"] and row["turn_id"] != "unthreaded"
+    assert row["topic_label"] == "레이어 캐시"
+    assert row["verdict"] == "explained"

@@ -1,12 +1,14 @@
 import functools
+import sqlite3
 
 from langgraph.graph import START, StateGraph, END
 from langgraph.prebuilt import tools_condition, ToolNode
-from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.checkpoint.sqlite import SqliteSaver
 from langchain_core.messages import ToolMessage
 
 from app.core import index
 from app.core.catalog import DEFAULT_USER_ID
+from app.core.paths import CHECKPOINTS_DB
 from app.core.telemetry import instrument_node
 from app.rag.state import GraphState, StudySessionState
 from app.rag.chain import build_embeddings, build_llm, search_source_paths, build_reranker
@@ -35,6 +37,20 @@ def route_after_tools(state: StudySessionState):
     if state.get("pending") or (isinstance(message, ToolMessage) and message.name == "answer_question"):
         return END
     return "agent"
+
+
+def build_checkpointer(path=None) -> SqliteSaver:
+    """대화 상태를 파일에 둔다 — 재시작해도 세션이 이어진다.
+
+    `check_same_thread=False`: uvicorn은 요청을 스레드풀에서 처리하는데 체크포인터는
+    프로세스 하나가 공유한다. 쓰기는 WAL + busy_timeout으로 줄을 세운다.
+    """
+    db = path or CHECKPOINTS_DB
+    db.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db, check_same_thread=False)
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA busy_timeout = 5000")
+    return SqliteSaver(conn)
 
 
 def build_rag_graph(user_id: int = DEFAULT_USER_ID):
@@ -112,4 +128,4 @@ def build_agent_graph(llm=None, tools=None, checkpointer=None, search_sources=No
     graph.add_conditional_edges("agent", tools_condition)
     graph.add_conditional_edges("tools", route_after_tools, {END: END, "agent": "agent"})
 
-    return graph.compile(checkpointer=checkpointer or InMemorySaver())
+    return graph.compile(checkpointer=checkpointer or build_checkpointer())
