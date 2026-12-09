@@ -20,9 +20,7 @@ from rank_bm25 import BM25Okapi
 from app.core import catalog, telemetry
 from app.core.paths import CHROMA_DIR, PROJECT_ROOT
 from app.domain import rubric
-from app.rag.prompts import (
-    DOC_QA_PROMPT, RECALL_QUESTION_PROMPT, TURN_PROMPT, format_doc_chat_history,
-)
+from app.rag.prompts import DOC_QA_PROMPT, TURN_PROMPT, format_doc_chat_history
 from app.schemas.rag import RubricObservation, RubricResult, TurnResult
 
 load_dotenv()
@@ -43,6 +41,7 @@ MAX_FOLLOWUPS = rubric.MAX_FOLLOWUPS
 RULE_VERSION = rubric.DEFAULT_RULE_VERSION  # 제품 기본 = 2 (요구 차원 모두 2점)
 follow_up_question = rubric.follow_up_question
 next_topic_question = rubric.next_topic_question
+recall_question = rubric.recall_question
 
 
 def decide(r: RubricResult, followups: int, topic: str, next_topic: str | None,
@@ -380,13 +379,6 @@ def answer_document_question(question: str, document_text: str, history: list[di
         "conversation": format_doc_chat_history(history),
         "question": question,
     })
-
-
-def generate_recall_question(llm, topic: str, conversation: str) -> str:
-    messages = RECALL_QUESTION_PROMPT.invoke(
-        {"conversation": conversation, "topic": topic}
-    ).to_messages()
-    return apply_fallback(llm).invoke(messages).content
 
 
 def _format_docs(docs):

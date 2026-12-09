@@ -2,9 +2,10 @@ import logging
 
 from langgraph.graph import MessagesState
 from langchain_core.messages import AIMessage, SystemMessage
+from app.domain.rubric import recall_question
 from app.rag.chain import (
     _extract_sources, apply_fallback, TOP_K, RELEVANCE_THRESHOLD, study_turn,
-    generate_recall_question, bm25_search, rerank_docs, RERANK_POOL_K,
+    bm25_search, rerank_docs, RERANK_POOL_K,
 )
 from app.rag.prompts import TOPIC_EXTRACT_PROMPT
 from app.rag.state import GraphState, StudySessionState
@@ -113,8 +114,11 @@ def make_study_node(judge_llm, gen_llm, search_sources):
         followups = state.get("followups", 0)
         full_explanation = f"{prior_explanation}\n{last_user_msg}" if prior_explanation else last_user_msg
 
+        # 판정은 "기본값"이 아니라 이번 질문이 실제로 요구한 차원으로 한다.
+        asked_dims = state.get("required_dims") or []
         result = study_turn(judge_llm, current_topic, next_topic, last_user_msg, conversation,
-                            explanation=full_explanation, followups=followups)
+                            explanation=full_explanation, followups=followups,
+                            required_dims=asked_dims)
         logger.debug(
             "study_turn topic=%r next_topic=%r followups=%d -> verdict=%s passed=%s stay=%s weak=%s next_question=%r",
             current_topic, next_topic, followups, result.verdict, result.passed, result.stay_on_topic,
@@ -122,7 +126,8 @@ def make_study_node(judge_llm, gen_llm, search_sources):
         )
 
         if result.stay_on_topic:
-            out = {"current_explanation": full_explanation, "followups": followups + 1}
+            out = {"current_explanation": full_explanation, "followups": followups + 1,
+                   "required_dims": result.next_required_dims}
             if result.next_question:
                 out["messages"] = [AIMessage(result.next_question)]
             return out
@@ -133,6 +138,7 @@ def make_study_node(judge_llm, gen_llm, search_sources):
             "answered": new_state["answered"],
             "seedlings": new_state["seedlings"],
             "current_explanation": "",
+            "required_dims": result.next_required_dims,
             "followups": 0,
         }
         if not is_complete(new_state):
@@ -198,10 +204,10 @@ def make_study_node(judge_llm, gen_llm, search_sources):
                     "messages": [AIMessage("체크된 주제가 없어요. 어떤 걸로 시작할지 직접 말해줄래요?")],
                 }
 
-        conversation = flatten_conversation(state["messages"])
-        question = generate_recall_question(gen_llm, kept[0], conversation)
+        question, dims = recall_question(kept[0])
         return {
             "pending": kept,
+            "required_dims": list(dims),
             "awaiting_topic_confirm": False,
             "selected_topics": None,
             "messages": [AIMessage(question)],
@@ -219,10 +225,10 @@ def make_study_node(judge_llm, gen_llm, search_sources):
         if not fresh:
             return finalize_node(state)
 
-        conversation = flatten_conversation(state["messages"])
-        question = generate_recall_question(gen_llm, fresh[0], conversation)
+        question, dims = recall_question(fresh[0])
         return {
             "pending": fresh,
+            "required_dims": list(dims),
             "umbrella": state.get("umbrella") or topics.umbrella,
             "awaiting_finalize": False,
             "messages": [AIMessage(question)],

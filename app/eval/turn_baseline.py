@@ -173,8 +173,9 @@ def prompt_fingerprint() -> str:
     from app.rag import prompts
 
     parts = []
-    for name in ("AGENT_SYSTEM_PROMPT", "TURN_PROMPT", "TOPIC_EXTRACT_PROMPT",
-                 "RECALL_QUESTION_PROMPT"):
+    # 인출 질문은 코드 템플릿이라 프롬프트가 없다 — 질문 문장이 바뀌면 rubric.py가 바뀌고,
+    # 그건 git sha로 잡힌다(프롬프트 해시의 일이 아니다).
+    for name in ("AGENT_SYSTEM_PROMPT", "TURN_PROMPT", "TOPIC_EXTRACT_PROMPT"):
         parts.append(f"{name}={getattr(prompts, name, '')!r}")
     return telemetry.prompt_hash("\n".join(parts))
 

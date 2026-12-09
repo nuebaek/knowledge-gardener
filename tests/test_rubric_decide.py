@@ -32,7 +32,10 @@ def test_defaults_match_design():
 def test_deep_confident_explanation_passes_and_asks_next_topic():
     t = _decide(_r(depth=(2, 2, 1, 0)))  # 요구 차원(정의·원리) 둘 다 2점
     assert (t.verdict, t.passed, t.stay_on_topic, t.outcome) == ("explained", True, False, "explained")
-    assert t.next_question == next_topic_question("dropout") and "dropout" in t.next_question
+    expected_q, expected_dims = next_topic_question("dropout")
+    assert t.next_question == expected_q and "dropout" in t.next_question
+    # 다음 주제 질문도 템플릿이므로 그 질문이 요구하는 차원이 함께 실려 나간다
+    assert t.next_required_dims == list(expected_dims) == ["definition", "mechanism"]
 
 
 def test_rule2_blocks_what_rule1_passed_on_the_same_observation():
@@ -202,3 +205,26 @@ def test_connection_quote_is_kept_even_when_connection_is_not_scored():
     assert obs.observed()["connection"] is None          # 점수는 미관찰
     assert obs.connection_quote == "dropout이랑 달라서"   # 인용은 보존
     assert rubric.connection_quote(obs.evidence()) == "dropout이랑 달라서"
+
+
+# --- 질문 템플릿: 문장과 요구 차원을 함께 들고 있다 -----------------------------
+
+def test_recall_template_states_its_required_dims():
+    """처음 보는 주제는 정의·원리를 묻는다. 질문과 요구 차원이 같은 곳에서 나와야
+    "물어본 것으로 판정"이 성립한다 — 기본값이 우연히 같아서 맞는 게 아니다."""
+    question, dims = rubric.recall_question("dropout")
+
+    assert dims == ("definition", "mechanism")
+    assert "dropout" in question
+    assert question == rubric.recall_question("dropout")[0]  # 같은 주제엔 같은 문장(결정적)
+
+
+def test_every_recall_template_declares_known_dims():
+    """복습 질문(적용·연결)이 들어올 자리 — 표에 항목이 늘어도 계약은 같아야 한다."""
+    from app.schemas.rag import DIMS
+
+    for name, (dims, variants) in rubric.RECALL_TEMPLATES.items():
+        assert dims and set(dims) <= set(DIMS), name
+        assert variants and all("{topic}" in v for v in variants), name
+        assert rubric.recall_question("어떤 주제", name)[1] == dims
+

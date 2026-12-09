@@ -25,6 +25,7 @@ class StudySessionState(MessagesState):
     seedlings: list[dict]
     umbrella: str
     current_explanation: str
+    required_dims: list[str]  # 지금 받은 질문이 요구한 차원 (질문 템플릿이 넣는다)
     followups: int
     awaiting_finalize: bool
     awaiting_topic_confirm: bool
