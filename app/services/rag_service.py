@@ -20,10 +20,13 @@ def _content_text(content) -> str:
     return "".join(part.get("text", "") if isinstance(part, dict) else str(part) for part in content)
 
 
-def converse(agent_graph, message: str, thread_id: str, selected_topics: list[str] | None = None) -> ConverseResponse:
+def converse(agent_graph, message: str, thread_id: str, selected_topics: list[str] | None = None,
+             turn_id: str | None = None) -> ConverseResponse:
     # turn_id는 여기서 만든다 — 턴 경계를 아는 건 그래프를 invoke하는 이 지점뿐이고,
     # 노드 계측(node_spans)은 config로 내려온 이 값을 그대로 쓴다.
-    config = {"configurable": {"thread_id": thread_id, "turn_id": telemetry.new_turn_id()}}
+    # 호출자가 넘기는 경우는 계측 러너뿐이다: 턴 벽시계 시간을 재는 쪽이 그 턴의 id를 알아야
+    # 나중에 node_spans와 짝지을 수 있는데, 여기서 만들면 그 id가 밖으로 나가지 않는다.
+    config = {"configurable": {"thread_id": thread_id, "turn_id": turn_id or telemetry.new_turn_id()}}
     before = agent_graph.get_state(config).values
 
     graph_input = {"messages": [("human", message)]}
