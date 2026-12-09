@@ -1,6 +1,8 @@
+import functools
 import logging
 import os
 import re
+import time
 from functools import lru_cache
 
 import chromadb
@@ -15,7 +17,7 @@ from langchain_text_splitters import (
 )
 from rank_bm25 import BM25Okapi
 
-from app.core import catalog
+from app.core import catalog, telemetry
 from app.core.paths import CHROMA_DIR, PROJECT_ROOT
 from app.rag.prompts import (
     DOC_QA_PROMPT, RECALL_QUESTION_PROMPT, TURN_PROMPT, format_doc_chat_history,
@@ -377,29 +379,72 @@ def default_llm():
     return apply_fallback(build_llm())
 
 
+_PROVIDER_BY_CLASS = {"ChatOllama": "ollama", "ChatAnthropic": "anthropic"}
+
+
+def _model_name(m) -> str:
+    return getattr(m, "model", None) or getattr(m, "model_name", None) or type(m).__name__
+
+
+def _provider_of(m) -> str:
+    """관측용 제공처 이름. OpenRouter와 EXAONE은 둘 다 ChatOpenAI라서 클래스로는 못 가른다
+    — base_url로 구분하고, 나머지는 클래스 이름으로 떨어진다."""
+    base = str(getattr(m, "openai_api_base", "") or getattr(m, "base_url", "") or "")
+    if "openrouter" in base:
+        return "openrouter"
+    if "exaone" in base:
+        return "exaone"
+    return _PROVIDER_BY_CLASS.get(type(m).__name__, type(m).__name__.lower())
+
+
+def _ms(start: float) -> int:
+    return round((time.perf_counter() - start) * 1000)
+
+
+def _invoke_chain(chain, input):
+    """폴백 체인을 순서대로 시도하고 `llm_calls` 1행을 남긴다.
+
+    논리적 호출 하나에 한 행이다. 폴백이 돌았으면 그 한 행이 "무엇이 왜 실패해서 누가
+    답했는지"를 담는다 — `fallback_from`은 직전에 실패한 모델, `error_kind`는 그 실패
+    이유. `latency_ms`는 실패한 시도까지 합한 벽시계 시간인데, 턴이 실제로 지불한 지연이
+    그것이기 때문이다(폴백 모델 혼자만의 지연은 레이턴시 예산에 쓸 수 없다).
+    """
+    start = time.perf_counter()
+    last_exc = None
+    for i, (provider, name, m) in enumerate(chain):
+        try:
+            result = m.invoke(input)
+        except Exception as exc:
+            logger.warning("LLM 호출 실패, 다음으로 폴백: %s -> %s: %s", name, type(exc).__name__, exc)
+            last_exc = exc
+            continue
+        if i > 0:
+            logger.warning("LLM 폴백 성공: %s (앞서 %d개 실패, 마지막 에러: %s)", name, i, last_exc)
+        telemetry.record_llm_call(
+            provider=provider, model=name, latency_ms=_ms(start), prompt=input, result=result,
+            fallback_from=chain[i - 1][1] if i else None,
+            error_kind=telemetry.error_kind(last_exc),
+        )
+        return result
+
+    provider, name, _ = chain[-1]
+    telemetry.record_llm_call(
+        provider=provider, model=name, latency_ms=_ms(start), prompt=input,
+        fallback_from=chain[-2][1] if len(chain) > 1 else None,
+        error_kind=telemetry.error_kind(last_exc),
+    )
+    raise last_exc
+
+
 def apply_fallback(model, configure=lambda m: m, fallback=None):
-    if not isinstance(model, BaseChatModel):
-        return configure(model)
-    fb = fallback if fallback is not None else [build_exaone_fallback_llm()]
-    raw_models = [model] + [f for f in (fb if isinstance(fb, list) else [fb]) if f is not None]
-    if len(raw_models) == 1:
-        return configure(model)
-    chain = [(getattr(m, "model", getattr(m, "model_name", type(m).__name__)), configure(m)) for m in raw_models]
-
-    def _invoke_with_fallback(input):
-        last_exc = None
-        for i, (name, m) in enumerate(chain):
-            try:
-                result = m.invoke(input)
-                if i > 0:
-                    logger.warning("LLM 폴백 성공: %s (앞서 %d개 실패, 마지막 에러: %s)", name, i, last_exc)
-                return result
-            except Exception as exc:
-                logger.warning("LLM 호출 실패, 다음으로 폴백: %s -> %s: %s", name, type(exc).__name__, exc)
-                last_exc = exc
-        raise last_exc
-
-    return RunnableLambda(_invoke_with_fallback)
+    """모델(+폴백)을 계측된 러너로 감싼다. 폴백이 없어도 감싸는 이유: 이게 모든 LLM 호출이
+    지나는 유일한 지점이라, 여기서 빠지면 그 호출은 관측에서 사라진다."""
+    raw_models = [model]
+    if isinstance(model, BaseChatModel) or fallback is not None:
+        fb = fallback if fallback is not None else [build_exaone_fallback_llm()]
+        raw_models += [f for f in (fb if isinstance(fb, list) else [fb]) if f is not None]
+    chain = [(_provider_of(m), _model_name(m), configure(m)) for m in raw_models]
+    return RunnableLambda(functools.partial(_invoke_chain, chain))
 
 
 def answer_document_question(question: str, document_text: str, history: list[dict]) -> str:

@@ -3,6 +3,13 @@ import pytest
 from app.core import catalog
 
 
+@pytest.fixture(autouse=True)
+def _telemetry_db(tmp_path_factory, monkeypatch):
+    """계측이 모든 그래프 턴에서 켜지므로, 어떤 테스트도 실제 data/library.db에 쓰지 않게
+    전역으로 DB를 돌린다. catalog_db를 따로 요청한 테스트는 그 뒤에 잡히므로 덮어쓴다."""
+    monkeypatch.setattr(catalog, "DB_PATH", tmp_path_factory.mktemp("telemetry") / "library.db")
+
+
 @pytest.fixture
 def catalog_db(tmp_path, monkeypatch):
     """카탈로그 테스트가 진짜 data/library.db를 안 건드리게 격리.

@@ -4,6 +4,7 @@ import time
 from fastapi import HTTPException
 from langchain_core.messages import AIMessage
 
+from app.core import telemetry
 from app.schemas.rag import ConverseResponse, SavedDocument, ThreadHistoryResponse, ThreadMessage
 
 logger = logging.getLogger(__name__)
@@ -20,7 +21,9 @@ def _content_text(content) -> str:
 
 
 def converse(agent_graph, message: str, thread_id: str, selected_topics: list[str] | None = None) -> ConverseResponse:
-    config = {"configurable": {"thread_id": thread_id}}
+    # turn_id는 여기서 만든다 — 턴 경계를 아는 건 그래프를 invoke하는 이 지점뿐이고,
+    # 노드 계측(node_spans)은 config로 내려온 이 값을 그대로 쓴다.
+    config = {"configurable": {"thread_id": thread_id, "turn_id": telemetry.new_turn_id()}}
     before = agent_graph.get_state(config).values
 
     graph_input = {"messages": [("human", message)]}
