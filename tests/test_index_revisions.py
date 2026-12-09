@@ -128,3 +128,34 @@ def test_자료가_없어도_리비전은_만들어진다(library):
     assert index.build_revision(USER, embeddings()) == 1
     opened = index.open_active(USER, embeddings())
     assert opened.docs == [] and opened.bm25 is None
+
+
+def test_활성_리비전이_없어도_그래프가_만들어지고_인출은_빈다(library, monkeypatch):
+    """자료가 없거나 첫 리비전이 검증에 걸린 사용자 — 기동이 터지면 안 된다.
+
+    전에는 build_rag_graph가 활성 리비전이 없을 때 None.vectorstore를 읽어
+    AttributeError로 죽었다. 그러면 그 사용자는 자료를 올릴 화면조차 못 본다.
+    """
+    from app.rag import graph as graph_module
+
+    # 카탈로그에는 있는데 파일이 없는 자료 → 첫 리비전이 검증에 걸려 활성이 되지 못한다
+    seed(library, USER, "a.md", "# 트랜잭션\n\n격리수준 메모")
+    (library / "a.md").unlink()
+
+    monkeypatch.setattr(graph_module, "build_embeddings", embeddings)
+    monkeypatch.setattr(graph_module, "build_llm", lambda *a, **k: None)
+    monkeypatch.setattr(graph_module, "build_reranker", lambda: None)
+
+    made = {}
+    original = graph_module.make_nodes
+
+    def spy(*args, **kwargs):
+        nodes = original(*args, **kwargs)
+        made["retrieve"] = nodes[0]
+        return nodes
+
+    monkeypatch.setattr(graph_module, "make_nodes", spy)
+
+    assert graph_module.build_rag_graph(USER) is not None
+    assert index.active_revision(USER) is None
+    assert made["retrieve"]({"question": "격리수준"}) == {"document": [], "doc_scores": []}
