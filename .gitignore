@@ -20,10 +20,9 @@ chroma_data/
 data/*
 !data/processed
 
-# 평가셋은 공개 (재현 가능하게) — 단, 중간 산출물과 원시 결과 덤프는 제외
-!data/eval/
-data/eval/**/_workspace/
-data/eval/results/
+# 평가 자료(라벨·블라인드 세트·실행 결과)는 레포에 커밋하지 않는다 — 소유자 결정.
+# 라벨은 로컬 브랜치에만 두고, 재현 테스트는 없으면 skip한다(tests/test_rubric_labels_baseline.py).
+data/eval/
 
 .claude/
 

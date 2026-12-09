@@ -286,7 +286,8 @@ def main(argv=None) -> int:
     if args.dry_run:
         return 0
 
-    from app.rag.chain import RULE_VERSION, _model_name, build_llm
+    from app.domain.rubric import DEFAULT_RULE_VERSION
+    from app.rag.chain import _model_name, build_llm
 
     # 메모리는 모델이 올라가기 전에 먼저 재야 한다 — 그래프를 빌드한 뒤에 재면
     # 앱 유휴 몫과 모델 몫을 가를 수 없다.
@@ -309,7 +310,7 @@ def main(argv=None) -> int:
     nodes, calls = fetch_rows(prefix, turn_ms)
     metrics = compute_metrics(turn_ms, nodes, calls)
     model = _model_name(build_llm())
-    run_id = record_eval_run(SUITE, metrics, model=model, rule_version=RULE_VERSION)
+    run_id = record_eval_run(SUITE, metrics, model=model, rule_version=DEFAULT_RULE_VERSION)
 
     print(f"\n## 레이턴시 기준선 (eval_runs id={run_id})\n")
     print(format_latency_table(metrics))
@@ -318,7 +319,7 @@ def main(argv=None) -> int:
         data = memory_budget.budget(memory_budget.finish(sample))
         mem_id = memory_budget.record(data, git_sha=_git_sha(),
                                       prompt_hash=prompt_fingerprint(), model=model,
-                                      rule_version=RULE_VERSION)
+                                      rule_version=DEFAULT_RULE_VERSION)
         print(f"\n## 메모리 예산 (eval_runs id={mem_id})\n")
         print(memory_budget.format_budget_table(data))
     return 0

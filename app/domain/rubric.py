@@ -1,0 +1,147 @@
+"""인출 답변 판정 — LLM·DB 없이 관찰값만 받아 통과 여부와 다음 질문을 정한다.
+
+규칙 2(현행 제품 기본값): 질문이 요구한 차원(required_dims)에서 각각 2점을 받으면 통과.
+요구하지 않은 차원은 `미관찰`이며 0점이 아니다 — 통과 판정과 꼬리질문 대상에서 모두 빠진다.
+
+규칙 1(네 점수 합계 >= 4)은 남겨둔다. 같은 관찰값에 규칙만 바꿔 다시 판정할 수 있어야
+과거 평가 결과와 비교가 되기 때문이다. 규칙 1에는 요구 차원 개념이 없다.
+"""
+import os
+from collections.abc import Iterable, Mapping
+from typing import Literal
+
+from app.schemas.rag import DIMS, TurnResult
+# 요구 차원이 주어지지 않았을 때의 기본값: 처음 보는 주제는 정의·원리를 묻는다.
+# 적용·연결은 복습에서 묻는다. 질문 템플릿이 요구 차원을 직접 넘기기 전까지 이 값이 쓰인다.
+DEFAULT_REQUIRED_DIMS = ("definition", "mechanism")
+RULE_VERSIONS = (1, 2)
+DEFAULT_RULE_VERSION = 2  # 제품 기본값 = 요구 차원 모두 2점
+# 규칙 1 전용: 네 점수 합 기준선. 규칙 1에서는 "원리 필수"를 뺐다 — 라벨에서 정의·비교형
+# 개념(401 vs 403 등)을 부당하게 막았기 때문. 규칙 2는 그 조건을 요구 차원으로 되살린다:
+# 원리를 묻지 않은 질문에서는 원리를 아예 채점하지 않으므로 같은 문제가 생기지 않는다.
+PASS_DEPTH = int(os.getenv("PASS_DEPTH", "4"))
+PASS_SCORE = 2  # 규칙 2: 요구 차원마다 필요한 점수
+MAX_FOLLOWUPS = 2  # 같은 토픽 꼬리질문 상한 — 없으면 judge가 계속 얕다고 할 때 무한 질문
+
+# 질문 문장은 LLM이 쓰지 않는다 — 가장 약한 요구 차원 + 사용자 원문 인용으로 코드가 만든다.
+# "사용자가 한 말만 쓴다"·"답을 흘리지 않는다"가 구조로 보장되고, judge 출력도 짧아진다.
+FOLLOW_UP_ORDER = ("mechanism", "application", "connection", "definition")  # 동점이면 앞쪽을 묻는다
+FOLLOW_UP_ASK = {
+    "definition": "그게 정확히 뭔지 한 문장으로 정의해볼래?",
+    "mechanism": "그게 왜, 어떻게 그렇게 되는지 과정을 설명해볼래?",
+    "application": "그걸 실제로 언제, 어떤 상황에서 쓰는지 예를 들어볼래?",
+    "connection": "그걸 비슷한 다른 개념과 비교하면 뭐가 다른지 설명해볼래?",
+}
+OFF_TOPIC_ASK = "지금 설명은 {topic}보다는 다른 얘기 같아. {topic}에 대해 아는 대로 다시 설명해볼래?"
+NEXT_TOPIC_ASK = (
+    "좋아. 다음은 {topic}. 네 말로 설명해볼래?",
+    "이번엔 {topic}에 대해 기억나는 대로 설명해줄래?",
+    "다음으로 {topic}, 어떻게 이해했는지 말해볼래?",
+)
+QUOTE_MAX = 40
+
+
+def required_dims(dims: Iterable[str] | None) -> tuple[str, ...]:
+    """요구 차원을 DIMS 순서로 정리한다. 비었으면 기본값(정의·원리)."""
+    wanted = {d for d in (dims or ()) if d in DIMS}
+    return tuple(d for d in DIMS if d in wanted) or DEFAULT_REQUIRED_DIMS
+
+
+def observed_scores(scores: Mapping[str, int], dims: Iterable[str] | None) -> dict[str, int | None]:
+    """요구하지 않은 차원은 None(미관찰). 저장·표시용 — 0점과 구분해야 한다."""
+    req = required_dims(dims)
+    return {d: (scores.get(d, 0) if d in req else None) for d in DIMS}
+
+
+def is_passed(rule_version: int, scores: Mapping[str, int], dims: Iterable[str] | None = None) -> bool:
+    if rule_version == 1:  # 기존 52건 비교용 — 미관찰 개념이 없고 네 점수를 다 본다
+        return sum(scores.get(d, 0) for d in DIMS) >= PASS_DEPTH
+    if rule_version != 2:
+        raise ValueError(f"알 수 없는 rule_version: {rule_version} (1 또는 2)")
+    return all(scores.get(d, 0) >= PASS_SCORE for d in required_dims(dims))
+
+
+def scope_dims(rule_version: int, dims: Iterable[str] | None = None) -> tuple[str, ...]:
+    """다시 물을 후보가 되는 차원. 규칙 1은 요구 차원 개념이 없어 네 차원을 다 본다."""
+    return DIMS if rule_version == 1 else required_dims(dims)
+
+
+def weak_dims(rule_version: int, scores: Mapping[str, int],
+              dims: Iterable[str] | None = None) -> list[str]:
+    """복습에서 다시 물을 차원.
+
+    규칙 1: 최저점 차원만(최저점이 2점 미만일 때) — 기존 결과와 그대로 비교되게 유지한다.
+    규칙 2: 요구 차원 중 2점에 못 미친 것. 미관찰 차원은 넣지 않는다.
+    """
+    scope = scope_dims(rule_version, dims)
+    if rule_version == 1:
+        low = min(scores.get(d, 0) for d in scope)
+        return [d for d in scope if scores.get(d, 0) == low] if low < PASS_SCORE else []
+    return [d for d in scope if scores.get(d, 0) < PASS_SCORE]
+
+
+def weakest_dim(rule_version: int, scores: Mapping[str, int],
+                dims: Iterable[str] | None = None) -> str:
+    """꼬리질문으로 되물을 차원 하나 — 범위 안 최저점, 동점이면 FOLLOW_UP_ORDER 앞쪽."""
+    scope = scope_dims(rule_version, dims)
+    low = min(scores.get(d, 0) for d in scope)
+    return next(d for d in FOLLOW_UP_ORDER if d in scope and scores.get(d, 0) == low)
+
+
+def verified_quote(evidence: Mapping[str, str] | None, scores: Mapping[str, int],
+                   explanation: str) -> str | None:
+    """점수가 가장 높은 항목의 근거 인용 — 실제 설명에 있는 문장일 때만(지어낸 인용 차단)."""
+    flat = " ".join(explanation.split())
+    for d in sorted(DIMS, key=lambda d: -scores.get(d, 0)):
+        q = " ".join((evidence or {}).get(d, "").split()).strip("\"'“”")
+        if q and q in flat:
+            return q if len(q) <= QUOTE_MAX else q[:QUOTE_MAX].rstrip() + "…"
+    return None
+
+
+def connection_quote(evidence: Mapping[str, str] | None) -> str:
+    """연결 인용은 '연결'을 요구하지 않은 질문에서도 늘 남긴다 — 지도 실선(concept_edges)의 재료."""
+    return ((evidence or {}).get("connection") or "").strip()
+
+
+def follow_up_question(topic: str, dim: str, quote: str | None) -> str:
+    lead = f'방금 "{quote}"라고 했는데,' if quote else f"{topic} 얘기를 조금 더 해보자."
+    return f"{lead} {FOLLOW_UP_ASK[dim]}"
+
+
+def next_topic_question(topic: str | None) -> str | None:
+    return NEXT_TOPIC_ASK[len(topic) % len(NEXT_TOPIC_ASK)].format(topic=topic) if topic else None
+
+
+def decide(
+    rule_version: Literal[1, 2],
+    scores: Mapping[str, int],
+    dims: Iterable[str] | None,
+    hedged: bool,
+    *,
+    skipped: bool = False,
+    on_topic: bool = True,
+    followups: int = 0,
+    topic: str = "",
+    next_topic: str | None = None,
+    evidence: Mapping[str, str] | None = None,
+    explanation: str = "",
+) -> TurnResult:
+    """LLM은 관찰만, 판정과 질문은 여기서. verdict=태도, passed=통과, stay_on_topic=꼬리질문 여부."""
+    next_q = next_topic_question(next_topic)
+    if skipped:
+        return TurnResult(verdict="skip", passed=False, next_question=next_q, rule_version=rule_version)
+    # 다른 개념을 설명했으면 점수는 이 토픽의 이해가 아니다 — 0으로 본다.
+    eff = {d: (scores.get(d, 0) if on_topic else 0) for d in DIMS}
+    passed = is_passed(rule_version, eff, dims)
+    verdict = "partial" if hedged else "explained"
+    if not passed and followups < MAX_FOLLOWUPS:
+        if on_topic:
+            quote = verified_quote(evidence, eff, explanation)
+            q = follow_up_question(topic, weakest_dim(rule_version, eff, dims), quote)
+        else:
+            q = OFF_TOPIC_ASK.format(topic=topic)
+        return TurnResult(verdict=verdict, stay_on_topic=True, passed=False, next_question=q,
+                          rule_version=rule_version)
+    return TurnResult(verdict=verdict, passed=passed, weak=weak_dims(rule_version, eff, dims),
+                      next_question=next_q, rule_version=rule_version)
