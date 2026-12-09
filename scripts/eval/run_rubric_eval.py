@@ -7,7 +7,8 @@
 
 측정:
   - 태도 정확도(verdict) + confusion — 기존 judge 기준선(EXAONE 46/49 = 93.9%)과 직접 비교 가능
-  - 통과 일치: 라벨 깊이합 >= PASS_DEPTH 인지 vs judge passed
+  - 통과 일치: 라벨 깊이합 >= PASS_DEPTH 인지 vs judge passed (규칙 1 고정)
+  - 같은 관찰값에 규칙 2(요구 차원 모두 2점)를 적용한 통과 건수
   - 항목별 일치: 정확히 같음 / ±1 이내 / 평균 편향(judge - 라벨)
   - 일관성(K회 모두 같은 verdict), 지연
 
@@ -27,6 +28,7 @@ from dotenv import load_dotenv  # noqa: E402
 
 load_dotenv(ROOT / ".env")
 
+from app.domain import rubric  # noqa: E402
 from app.rag.chain import DIMS, PASS_DEPTH, decide  # noqa: E402
 from app.rag.prompts import TURN_PROMPT  # noqa: E402
 from app.schemas.rag import RubricResult  # noqa: E402
@@ -90,7 +92,8 @@ def summarize(run_):
         return None, None, None
     r = RubricResult(**run_["obs"])
     # followups를 크게 줘 꼬리질문 분기를 막고, 이 발화 하나로 내린 최종 판정을 본다.
-    t = decide(r, followups=10**6, topic="", next_topic=None)
+    # 기준선 비교는 규칙 1(합계 >= PASS_DEPTH) 고정 — 제품 기본값(규칙 2)과 섞이면 52건과 비교가 깨진다.
+    t = decide(r, followups=10**6, topic="", next_topic=None, rule_version=1)
     return t.verdict, t.passed, {d: getattr(r, d).score for d in DIMS}
 
 
@@ -123,8 +126,10 @@ def report(name, k, cases, runs) -> str:
          "| 사람\\judge | " + " | ".join(VERDICTS) + " |", "|---|---|---|---|"]
     for h in VERDICTS:
         L.append(f"| **{h}** | " + " | ".join(str(mx.get((h, j), 0)) for j in VERDICTS) + " |")
+    rule2 = sum(1 for c in scored if rubric.is_passed(2, firsts[c["id"]][2], rubric.DIMS))
     L += ["", f"## 통과 일치 **{pass_ok}/{len(scored)} = {pass_ok / len(scored):.1%}** "
-              f"(라벨 깊이합 >= {PASS_DEPTH} vs judge passed)", "",
+              f"(규칙 1: 라벨 깊이합 >= {PASS_DEPTH} vs judge passed)", "",
+          f"- 같은 관찰값에 규칙 2(네 차원 모두 2점)를 적용한 judge 통과: {rule2}/{len(scored)}", "",
           "## 항목별 일치 (skip 제외)", "", "| 항목 | 정확히 일치 | ±1 이내 | 평균 편향(judge-라벨) |", "|---|---|---|---|"]
     for d, exact, near, bias, n in dim_rows:
         L.append(f"| {d} | {exact}/{n} = {exact / n:.0%} | {near}/{n} = {near / n:.0%} | {bias:+.2f} |")
