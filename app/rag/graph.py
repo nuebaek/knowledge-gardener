@@ -45,13 +45,19 @@ def build_rag_graph(user_id: int = DEFAULT_USER_ID):
     한 번만 만들고(코퍼스가 작아 매 요청 재구축은 낭비), 이후 매 질문마다 재사용.
     """
     embeddings = build_embeddings()
-    revision = index.ensure_revision(user_id, embeddings) and index.open_active(user_id, embeddings)
+    index.ensure_revision(user_id, embeddings)
+    # 활성 리비전이 없을 수 있다 — 자료가 아직 하나도 없거나, 첫 리비전이 검증에 걸려
+    # 활성이 된 리비전이 없는 경우. 그때는 검색기 없이 그래프를 만들고 인출은 근거 0건으로
+    # 답한다. 여기서 터뜨리면 그 사용자는 질문은 물론 자료를 올릴 화면조차 못 본다.
+    revision = index.open_active(user_id, embeddings)
     llm = build_llm()
     reranker = build_reranker()
 
     retrieve_node, generate_node, grade_docs_node, rewrite_query_node = make_nodes(
-        revision.vectorstore, PROMPT, REWRITE_PROMPT, llm,
-        bm25=revision.bm25, bm25_docs=revision.docs, reranker=reranker,
+        revision.vectorstore if revision else None, PROMPT, REWRITE_PROMPT, llm,
+        bm25=revision.bm25 if revision else None,
+        bm25_docs=revision.docs if revision else [],
+        reranker=reranker,
     )
 
     graph = StateGraph(GraphState)

@@ -35,6 +35,11 @@ def make_nodes(vectorstore, prompt, rewrite_prompt, llm, bm25=None, bm25_docs=No
     llm = apply_fallback(llm)
 
     def retrieve_node(state: GraphState):
+        if vectorstore is None:
+            # 활성 리비전이 없는 사용자 — 찾을 코퍼스가 없으니 근거 0건.
+            # generate_node가 이 상태를 "자료에 없다"로 답한다.
+            return {"document": [], "doc_scores": []}
+
         rewritten_question = state.get("rewritten_question", "")
         if rewritten_question:
             question = rewritten_question
