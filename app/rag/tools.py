@@ -7,6 +7,7 @@ from langgraph.prebuilt import InjectedState
 from langgraph.types import Command
 
 from app.core import catalog
+from app.core.catalog import DEFAULT_USER_ID
 from app.rag.chain import apply_fallback, build_llm
 from app.rag.graph import build_rag_graph
 from app.rag.prompts import TOPIC_EXTRACT_PROMPT
@@ -27,7 +28,7 @@ def _match_documents(query: str | None) -> list[str]:
         needle = query.lower()
         return [
             row["source_path"]
-            for row in catalog.list_documents()
+            for row in catalog.list_documents(DEFAULT_USER_ID)
             if needle in row["source_path"].lower() or needle in row["title"].lower()
         ]
 
@@ -35,7 +36,7 @@ def _match_documents(query: str | None) -> list[str]:
     return [
         row["source_path"]
         for doc_type in ("dailynote", "til")
-        for row in catalog.list_documents(doc_type=doc_type)
+        for row in catalog.list_documents(DEFAULT_USER_ID, doc_type=doc_type)
         if row["created_at"].startswith(today)
     ]
 

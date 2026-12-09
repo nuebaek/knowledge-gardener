@@ -1,13 +1,39 @@
+import functools
 import statistics
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from langchain_chroma import Chroma  # noqa: E402
+
+from app.core import catalog, index  # noqa: E402
 from app.rag.chain import (  # noqa: E402
-    RELEVANCE_THRESHOLD, TOP_K, _extract_sources, bm25_search, build_bm25, build_embeddings,
-    get_vectorstore, hybrid_merge, load_split_docs, search_source_paths,
+    RELEVANCE_THRESHOLD, TOP_K, _extract_sources, bm25_search, build_chroma_client,
+    build_embeddings, hybrid_merge, load_split_docs, search_source_paths,
 )
+
+USER_ID = catalog.DEFAULT_USER_ID
+
+
+def serving_revision():
+    """서빙과 같은 활성 리비전(dense + BM25)을 연다."""
+    embeddings = build_embeddings()
+    index.ensure_revision(USER_ID, embeddings)
+    return index.open_active(USER_ID, embeddings)
+
+
+def model_vectorstore(embeddings, collection: str) -> Chroma:
+    """--compare 전용 일회성 컬렉션. 모델마다 벡터 차원이 달라 리비전과 섞을 수 없다."""
+    client = build_chroma_client()
+    if collection in {c.name for c in client.list_collections()}:
+        if client.get_collection(collection).count() > 0:
+            return Chroma(client=client, collection_name=collection, embedding_function=embeddings)
+        client.delete_collection(collection)
+    return Chroma.from_documents(
+        load_split_docs(catalog.list_documents(USER_ID)), embeddings,
+        client=client, collection_name=collection,
+    )
 
 # --compare용. 모델마다 벡터 차원이 다르므로 컬렉션을 분리해야 한다(섞으면 차원 불일치로 터짐).
 COMPARE_MODELS = [
@@ -214,9 +240,11 @@ def _run(label: str, eval_set: list, retriever) -> dict:
     return {"n": n, "hits": hits, "recall": recall_sum, "prec": prec_sum, "rr": rr_sum}
 
 
-def evaluate(retriever=search_source_paths, retriever_name: str = "dense (search_source_paths)"):
+def evaluate(retriever=None, retriever_name: str = "dense (search_source_paths)"):
     """전체 eval 실행. 하이브리드 검색기를 만들면 evaluate(hybrid_retriever, "hybrid")로
     호출해 dense와 같은 문항으로 비교하면 된다."""
+    if retriever is None:
+        retriever = functools.partial(search_source_paths, USER_ID)
     print(f"### retriever = {retriever_name}\n")
     print("=== primary (header-worded) ===")
     p = _run("primary", EVAL_SET, retriever)
@@ -250,7 +278,7 @@ def evaluate_threshold():
     실제로 정답 문서였던 경우"(양성)와 "애초에 코퍼스에 답이 없어야 하는 경우"(음성)의 점수
     분포를 비교한다. `uv run python scripts/eval_retrieval.py --threshold`로 실행 — 임베딩이
     로컬 모델(bge-m3)이라 API 비용은 없지만 첫 실행은 모델 로드로 느릴 수 있다."""
-    vectorstore = get_vectorstore(build_embeddings())
+    vectorstore = serving_revision().vectorstore
 
     positive_scores = []
     for question, expected in EVAL_SET + HARD_EVAL_SET + KOREAN_EVAL_SET:
@@ -295,13 +323,11 @@ _bm25_cache: dict = {}
 def hybrid_search_source_paths(question, k=TOP_K):
     """search_source_paths와 같은 시그니처의 dense+BM25(RRF) 검색기. BM25 인덱스는 실제
     서빙 컬렉션과 같은 코퍼스(load_split_docs())로 한 번만 만들어 재사용한다."""
-    if "index" not in _bm25_cache:
-        docs = load_split_docs()
-        _bm25_cache["docs"] = docs
-        _bm25_cache["index"] = build_bm25(docs)
-    vectorstore = get_vectorstore(build_embeddings())
-    dense_docs = vectorstore.similarity_search(question, k=k)
-    bm25_docs = bm25_search(_bm25_cache["index"], _bm25_cache["docs"], question, k=k)
+    if "revision" not in _bm25_cache:
+        _bm25_cache["revision"] = serving_revision()
+    revision = _bm25_cache["revision"]
+    dense_docs = revision.vectorstore.similarity_search(question, k=k)
+    bm25_docs = bm25_search(revision.bm25, revision.docs, question, k=k)
     return _extract_sources(hybrid_merge(dense_docs, bm25_docs, k=k))
 
 
@@ -312,7 +338,7 @@ def compare_models():
     for label, model_name, collection in COMPARE_MODELS:
         build_embeddings.cache_clear()  # maxsize=1이라 모델 교체 시 이전 모델 해제
         print(f"\n{'=' * 70}\n### {label} — {model_name}\n{'=' * 70}")
-        vectorstore = get_vectorstore(build_embeddings(model_name), collection)
+        vectorstore = model_vectorstore(build_embeddings(model_name), collection)
 
         def retrieve(question, k=TOP_K, _vs=vectorstore):
             return _extract_sources(_vs.similarity_search(question, k=k))

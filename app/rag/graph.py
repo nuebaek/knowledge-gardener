@@ -1,11 +1,15 @@
+import functools
+
 from langgraph.graph import START, StateGraph, END
 from langgraph.prebuilt import tools_condition, ToolNode
 from langgraph.checkpoint.memory import InMemorySaver
 from langchain_core.messages import ToolMessage
 
+from app.core import index
+from app.core.catalog import DEFAULT_USER_ID
 from app.core.telemetry import instrument_node
 from app.rag.state import GraphState, StudySessionState
-from app.rag.chain import build_embeddings, build_llm, get_vectorstore, search_source_paths, build_bm25, load_split_docs, build_reranker
+from app.rag.chain import build_embeddings, build_llm, search_source_paths, build_reranker
 from app.rag.nodes import make_nodes, make_agent_node, make_study_node
 from app.rag.prompts import AGENT_SYSTEM_PROMPT, PROMPT, REWRITE_PROMPT
 
@@ -33,20 +37,21 @@ def route_after_tools(state: StudySessionState):
     return "agent"
 
 
-def build_rag_graph():
-    embeddings = build_embeddings()
-    vectorstore = get_vectorstore(embeddings)
-    llm = build_llm()
+def build_rag_graph(user_id: int = DEFAULT_USER_ID):
+    """그 사용자의 활성 리비전 하나만 보는 QA 그래프. dense와 BM25가 같은 리비전이다.
 
-    # dense+BM25 후보를 cross-encoder로 재점수한다(RRF는 n=210 실측에서 기각됨,
-    # docs/2026-08-04-hybrid-search-design.md §4/§7) — 인덱스·리랭커는 그래프 빌드 시
-    # 한 번만 만들고(코퍼스가 작아 매 요청 재구축은 낭비), 이후 매 질문마다 재사용.
-    bm25_docs = load_split_docs()
-    bm25 = build_bm25(bm25_docs)
+    dense+BM25 후보를 cross-encoder로 재점수한다(RRF는 n=210 실측에서 기각됨,
+    docs/2026-08-04-hybrid-search-design.md §4/§7) — 인덱스·리랭커는 그래프 빌드 시
+    한 번만 만들고(코퍼스가 작아 매 요청 재구축은 낭비), 이후 매 질문마다 재사용.
+    """
+    embeddings = build_embeddings()
+    revision = index.ensure_revision(user_id, embeddings) and index.open_active(user_id, embeddings)
+    llm = build_llm()
     reranker = build_reranker()
 
     retrieve_node, generate_node, grade_docs_node, rewrite_query_node = make_nodes(
-        vectorstore, PROMPT, REWRITE_PROMPT, llm, bm25=bm25, bm25_docs=bm25_docs, reranker=reranker,
+        revision.vectorstore, PROMPT, REWRITE_PROMPT, llm,
+        bm25=revision.bm25, bm25_docs=revision.docs, reranker=reranker,
     )
 
     graph = StateGraph(GraphState)
@@ -78,7 +83,9 @@ def build_agent_graph(llm=None, tools=None, checkpointer=None, search_sources=No
     judge_llm = judge_llm if judge_llm is not None else fast_llm
     llm = llm if llm is not None else build_llm()
     tools = tools if tools is not None else make_tools(llm=fast_llm)  # llm은 write_daily 주제 추출에만 쓰임
-    search_sources = search_sources if search_sources is not None else search_source_paths
+    search_sources = search_sources if search_sources is not None else functools.partial(
+        search_source_paths, DEFAULT_USER_ID
+    )
     agent_node = make_agent_node(llm, tools, AGENT_SYSTEM_PROMPT)
     study_node, finalize_node, confirm_finalize_node, confirm_topics_node = make_study_node(judge_llm, llm, search_sources)
 

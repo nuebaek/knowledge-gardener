@@ -17,7 +17,7 @@ from app.core import catalog
 
 
 def main() -> None:
-    result = catalog.sync_from_disk()
+    result = catalog.sync_from_disk(catalog.DEFAULT_USER_ID)
     print(f"동기화 완료: upsert {result['upserted']}개, 삭제(고아 row 정리) {result['pruned']}개 → {catalog.DB_PATH}")
 
 

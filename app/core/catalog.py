@@ -10,6 +10,11 @@ from app.core.paths import LIBRARY_DB, PROCESSED_DIR, PROJECT_ROOT, WRITER_DIR
 
 BASE_DIR = PROJECT_ROOT
 DB_PATH = LIBRARY_DB
+
+# 단일 사용자 앱의 그 한 명. 저장 계층 함수는 user_id에 기본값을 두지 않는다 —
+# 기본값이 있으면 사용자를 깜빡 넘기지 않은 호출이 조용히 1번 사용자의 자료를 읽는다.
+# 호출하는 쪽에서 이 상수를 명시적으로 넘긴다.
+DEFAULT_USER_ID = 1
 _WRITER_TITLE_KEY = {"dailynote": "topic"}
 
 MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
@@ -74,7 +79,7 @@ def strip_frontmatter(text: str) -> str:
     return parts[2].lstrip("\n") if len(parts) == 3 else text
 
 
-def upsert_document(path: Path, *, source_type: str, doc_type: str, title: str) -> bool:
+def upsert_document(user_id: int, path: Path, *, source_type: str, doc_type: str, title: str) -> bool:
     content = path.read_text(encoding="utf-8")
     content_hash = sha256(content.encode("utf-8")).hexdigest()
     source_path = _rel(path)
@@ -82,8 +87,8 @@ def upsert_document(path: Path, *, source_type: str, doc_type: str, title: str) 
 
     with _connect() as conn:
         row = conn.execute(
-            "SELECT content_hash, created_at FROM documents WHERE source_path = ?",
-            (source_path,),
+            "SELECT content_hash, created_at FROM documents WHERE user_id = ? AND source_path = ?",
+            (user_id, source_path),
         ).fetchone()
         if row and row["content_hash"] == content_hash:
             return False
@@ -91,8 +96,8 @@ def upsert_document(path: Path, *, source_type: str, doc_type: str, title: str) 
         conn.execute(
             """
             INSERT INTO documents
-                (source_path, title, source_type, doc_type, content_hash, char_count, created_at, updated_at, indexed_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                (user_id, source_path, title, source_type, doc_type, content_hash, char_count, created_at, updated_at, indexed_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
             ON CONFLICT(source_path) DO UPDATE SET
                 title = excluded.title,
                 content_hash = excluded.content_hash,
@@ -101,19 +106,19 @@ def upsert_document(path: Path, *, source_type: str, doc_type: str, title: str) 
                 indexed_at = NULL
             """,
             (
-                source_path, title, source_type, doc_type, content_hash, len(content),
+                user_id, source_path, title, source_type, doc_type, content_hash, len(content),
                 row["created_at"] if row else now, now,
             ),
         )
         conn.execute("DELETE FROM documents_fts WHERE source_path = ?", (source_path,))
         conn.execute(
-            "INSERT INTO documents_fts (source_path, title, body) VALUES (?, ?, ?)",
-            (source_path, title, strip_frontmatter(content)),
+            "INSERT INTO documents_fts (source_path, user_id, title, body) VALUES (?, ?, ?, ?)",
+            (source_path, user_id, title, strip_frontmatter(content)),
         )
     return True
 
 
-def list_documents(*, doc_type: str | None = None, tag: str | None = None) -> list[sqlite3.Row]:
+def list_documents(user_id: int, *, doc_type: str | None = None, tag: str | None = None) -> list[sqlite3.Row]:
     query = """
         SELECT d.*, (
             SELECT GROUP_CONCAT(t.name) FROM document_tags dt JOIN tags t ON t.id = dt.tag_id
@@ -121,7 +126,7 @@ def list_documents(*, doc_type: str | None = None, tag: str | None = None) -> li
         ) AS tags
         FROM documents d
     """
-    conditions, params = [], []
+    conditions, params = ["d.user_id = ?"], [user_id]
     if tag:
         conditions.append("""
             d.source_path IN (
@@ -133,48 +138,58 @@ def list_documents(*, doc_type: str | None = None, tag: str | None = None) -> li
     if doc_type:
         conditions.append("d.doc_type = ?")
         params.append(doc_type)
-    if conditions:
-        query += " WHERE " + " AND ".join(conditions)
+    query += " WHERE " + " AND ".join(conditions)
     query += " ORDER BY d.updated_at DESC"
 
     with _connect() as conn:
         return conn.execute(query, params).fetchall()
 
 
-def pending_reindex() -> list[sqlite3.Row]:
+def pending_reindex(user_id: int) -> list[sqlite3.Row]:
+    """내용 해시가 바뀌어(또는 아직 한 번도 색인되지 않아) 새 리비전이 필요한 자료."""
     with _connect() as conn:
-        return conn.execute("SELECT * FROM documents WHERE indexed_at IS NULL").fetchall()
+        return conn.execute(
+            "SELECT * FROM documents WHERE user_id = ? AND indexed_at IS NULL", (user_id,)
+        ).fetchall()
 
 
-def mark_indexed(source_path: str) -> None:
+def mark_indexed(user_id: int, source_path: str) -> None:
     with _connect() as conn:
         conn.execute(
-            "UPDATE documents SET indexed_at = ? WHERE source_path = ?",
-            (datetime.now(timezone.utc).isoformat(), source_path),
+            "UPDATE documents SET indexed_at = ? WHERE user_id = ? AND source_path = ?",
+            (datetime.now(timezone.utc).isoformat(), user_id, source_path),
         )
 
 
-def get_document(source_path: str) -> sqlite3.Row | None:
+def get_document(user_id: int, source_path: str) -> sqlite3.Row | None:
     with _connect() as conn:
         return conn.execute(
-            "SELECT * FROM documents WHERE source_path = ?", (source_path,)
+            "SELECT * FROM documents WHERE user_id = ? AND source_path = ?", (user_id, source_path)
         ).fetchone()
 
 
-def prune_missing() -> list[str]:
-    stale = [row["source_path"] for row in list_documents() if not (BASE_DIR / row["source_path"]).exists()]
+def prune_missing(user_id: int) -> list[str]:
+    stale = [
+        row["source_path"] for row in list_documents(user_id)
+        if not (BASE_DIR / row["source_path"]).exists()
+    ]
     for source_path in stale:
-        delete_document(source_path)
+        delete_document(user_id, source_path)
     return stale
 
 
-def delete_document(source_path: str) -> None:
+def delete_document(user_id: int, source_path: str) -> None:
     with _connect() as conn:
-        conn.execute("DELETE FROM documents WHERE source_path = ?", (source_path,))
-        conn.execute("DELETE FROM documents_fts WHERE source_path = ?", (source_path,))
+        conn.execute(
+            "DELETE FROM documents WHERE user_id = ? AND source_path = ?", (user_id, source_path)
+        )
+        conn.execute(
+            "DELETE FROM documents_fts WHERE source_path = ? AND user_id = ?",
+            (source_path, user_id),
+        )
 
 
-def fts_search(query: str, limit: int = 100) -> list[dict]:
+def fts_search(user_id: int, query: str, limit: int = 100) -> list[dict]:
     """trigram 매치를 관련도(rank)순으로, source_path/title을 반환한다. title까지 여기서
     바로 뽑는 이유: 매치 건마다 get_document()를 따로 부르면 _connect()가 매번 새 커넥션을
     여는 비용이 매치 수만큼 쌓여, 매치가 많은(흔한) 검색어에서는 그 비용이 이 함수로
@@ -183,12 +198,15 @@ def fts_search(query: str, limit: int = 100) -> list[dict]:
     literal = '"' + query.replace('"', '""') + '"'
     with _connect() as conn:
         rows = conn.execute(
-            "SELECT source_path, title FROM documents_fts WHERE documents_fts MATCH ? ORDER BY rank LIMIT ?",
-            (literal, limit),
+            "SELECT source_path, title FROM documents_fts"
+            " WHERE documents_fts MATCH ? AND user_id = ? ORDER BY rank LIMIT ?",
+            (literal, user_id, limit),
         ).fetchall()
     return [{"source_path": r["source_path"], "title": r["title"]} for r in rows]
 
 
+# 태그 세 함수는 source_path만 받는다. tags·document_tags에는 user_id가 없고, 호출하는
+# 쪽이 먼저 get_document(user_id, ...)로 그 자료가 내 것인지 확인한 뒤에만 부른다.
 def list_tags(source_path: str) -> list[str]:
     with _connect() as conn:
         rows = conn.execute(
@@ -269,18 +287,18 @@ def _processed_title(stem: str) -> str:
     return " ".join(w if w.isdigit() else w.capitalize() for w in words)
 
 
-def sync_from_disk() -> dict:
+def sync_from_disk(user_id: int) -> dict:
     upserted = 0
     for doc_type_dir in sorted(p for p in WRITER_DIR.iterdir() if p.is_dir()) if WRITER_DIR.exists() else []:
         for path in sorted(doc_type_dir.glob("*.md")):
             upserted += upsert_document(
-                path, source_type="writer", doc_type=doc_type_dir.name,
+                user_id, path, source_type="writer", doc_type=doc_type_dir.name,
                 title=_writer_title(path, doc_type_dir.name),
             )
     for path in sorted(PROCESSED_DIR.glob("**/*.md")) if PROCESSED_DIR.exists() else []:
         upserted += upsert_document(
-            path, source_type="ingest", doc_type="processed", title=_processed_title(path.stem)
+            user_id, path, source_type="ingest", doc_type="processed", title=_processed_title(path.stem)
         )
 
-    pruned = prune_missing()
+    pruned = prune_missing(user_id)
     return {"upserted": upserted, "pruned": len(pruned)}
