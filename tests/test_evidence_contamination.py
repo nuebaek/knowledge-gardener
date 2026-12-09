@@ -18,13 +18,6 @@ from app.core import catalog
 from app.rag import chain
 from app.writer import writer
 
-# 재현 커밋 — 지금 코드는 세 경로 모두로 흘린다. 실패를 커밋에 남기려고 xfail(strict)로
-# 묶는다. strict이라 "고쳐졌는데 xfail이 남아 있는" 상태도 실패로 잡힌다. 다음 커밋에서
-# 이 두 줄을 떼고 고친다.
-pytestmark = pytest.mark.xfail(
-    strict=True, reason="재현: 데일리노트가 documents로 등록돼 검색 재료가 된다",
-)
-
 # 세상에 이 문장이 존재하는 곳은 학습자의 틀린 설명 안뿐이다 — 자료에는 없다.
 WRONG_SENTENCE = "드롭아웃은 학습률을 0으로 만들어서 가중치를 얼려두는 장치야"
 

@@ -47,6 +47,8 @@ def isolated_corpus(catalog_db, monkeypatch):
     from app.services import corpus_service
 
     monkeypatch.setattr(corpus_service, "PROJECT_ROOT", catalog_db)
+    # 학습 기록은 documents에 없고 디스크에서 읽으므로 WRITER_DIR도 테스트 트리를 봐야 한다
+    monkeypatch.setattr(corpus_service, "WRITER_DIR", catalog_db / "data" / "writer")
     monkeypatch.setattr(
         corpus_service,
         "ALLOWED_ROOTS",
