@@ -2,9 +2,11 @@ import logging
 
 from langgraph.graph import MessagesState
 from langchain_core.messages import AIMessage, SystemMessage
+from app.core import attempts, catalog, jobs, telemetry
+from app.domain import rubric
 from app.domain.rubric import recall_question
 from app.rag.chain import (
-    _extract_sources, apply_fallback, TOP_K, RELEVANCE_THRESHOLD, study_turn,
+    _extract_sources, apply_fallback, TOP_K, RELEVANCE_THRESHOLD, decide, observe_turn,
     bm25_search, rerank_docs, RERANK_POOL_K,
 )
 from app.rag.prompts import TOPIC_EXTRACT_PROMPT
@@ -19,6 +21,16 @@ logger = logging.getLogger(__name__)
 
 NO_CONTEXT_ANSWER = "제공된 자료에 이 내용이 없습니다."  # PROMPT가 근거 없을 때 쓰라고 지시하는 문구와 동일
 FINALIZE_CONFIRM_MESSAGE = "수고했어요! 오늘 배운 내용 정리해서 저장할까요? 더 이야기하고 싶은 게 있으면 말해주세요."
+# judge가 전부 실패한 턴 — 답은 저장됐고 판정만 뒤로 밀렸다는 걸 사용자에게 그대로 말한다.
+JUDGE_UNAVAILABLE_MESSAGE = "답은 저장했어요. 판정이 지금 안 돼서 나중에 다시 할게요."
+
+
+def _last_question(messages) -> str:
+    """사용자가 답한 그 질문. 마지막 발화(사용자 답) 앞의 가장 최근 AI 발화다."""
+    for m in reversed(messages[:-1]):
+        if isinstance(m, AIMessage):
+            return m.content if isinstance(m.content, str) else str(m.content)
+    return ""
 
 
 def make_agent_node(llm, tools, system_prompt):
@@ -101,6 +113,24 @@ def make_nodes(vectorstore, prompt, rewrite_prompt, llm, bm25=None, bm25_docs=No
     return retrieve_node, generate_node, grade_docs_node, rewrite_query_node
 
 
+def _unjudged_turn(state: StudySessionState, topic: str, next_topic: str | None) -> dict:
+    """judge가 실패한 턴. 답은 `attempts`에 있으니 세션은 멈추지 않고 다음 주제로 넘어간다.
+
+    answered · seedlings에는 넣지 않는다 — 통과도 🌱도 아직 모르기 때문이다. 그 주제의
+    판정은 `rejudge` 작업이 `attempts`에 채운다(복습 일정도 거기서 읽는다).
+    """
+    pending = [t for t in state["pending"] if t != topic]
+    out = {"pending": pending, "current_explanation": "", "followups": 0}
+    if pending:
+        question, dims = rubric.next_topic_question(next_topic)
+        out["required_dims"] = list(dims)
+        out["messages"] = [AIMessage(f"{JUDGE_UNAVAILABLE_MESSAGE} {question}")]
+        return out
+    out["awaiting_finalize"] = True
+    out["messages"] = [AIMessage(f"{JUDGE_UNAVAILABLE_MESSAGE} {FINALIZE_CONFIRM_MESSAGE}")]
+    return out
+
+
 def make_study_node(judge_llm, gen_llm, search_sources):
     topic_extractor = apply_fallback(gen_llm, lambda m: m.with_structured_output(TopicList))
 
@@ -116,11 +146,36 @@ def make_study_node(judge_llm, gen_llm, search_sources):
 
         # 판정은 "기본값"이 아니라 이번 질문이 실제로 요구한 차원으로 한다.
         asked_dims = state.get("required_dims") or []
-        result = study_turn(judge_llm, current_topic, next_topic, last_user_msg, conversation,
-                            explanation=full_explanation, followups=followups,
-                            required_dims=asked_dims)
+        # 판정보다 먼저 저장한다. 체크포인트는 이 노드가 끝난 뒤에 쓰이므로, 두 DB 사이에서
+        # 죽어도 같은 turn_id의 재요청이 이 행을 갱신한다(새 행이 생기지 않는다).
+        ids = telemetry.current()
+        attempt_id = attempts.start(
+            catalog.DEFAULT_USER_ID,
+            thread_id=ids.get("thread_id") or "unthreaded",
+            turn_id=ids.get("turn_id") or telemetry.new_turn_id(),
+            topic=current_topic,
+            question_text=_last_question(state["messages"]),
+            required_dims=asked_dims,
+            rule_version=rubric.DEFAULT_RULE_VERSION,
+            wording=full_explanation,
+            hinted=followups > 0,  # 꼬리질문을 본 뒤의 답인가
+        )
+
+        try:
+            observation = observe_turn(judge_llm, current_topic, last_user_msg, conversation,
+                                       explanation=full_explanation, required_dims=asked_dims)
+        except Exception:
+            # 폴백까지 전부 실패 — 답은 verdict NULL로 남아 있고 재판정을 큐에 넣는다.
+            logger.exception("judge 전부 실패 — attempt %s를 재판정 큐에 넣는다", attempt_id)
+            jobs.enqueue(catalog.DEFAULT_USER_ID, "rejudge", {"attempt_id": attempt_id},
+                         dedup_key=f"rejudge:{attempt_id}", priority=jobs.PRIORITY_INTERACTIVE)
+            return _unjudged_turn(state, current_topic, next_topic)
+
+        result = decide(observation, followups, current_topic, next_topic, full_explanation,
+                        rule_version=rubric.DEFAULT_RULE_VERSION)
+        attempts.finish(attempt_id, observation=observation, result=result)
         logger.debug(
-            "study_turn topic=%r next_topic=%r followups=%d -> verdict=%s passed=%s stay=%s weak=%s next_question=%r",
+            "study turn topic=%r next_topic=%r followups=%d -> verdict=%s passed=%s stay=%s weak=%s next_question=%r",
             current_topic, next_topic, followups, result.verdict, result.passed, result.stay_on_topic,
             result.weak, result.next_question,
         )

@@ -37,7 +37,7 @@ EXPECTED_TABLES = {
     "llm_calls", "node_spans", "eval_runs",
 }
 
-LATEST_VERSION = 3
+LATEST_VERSION = 4
 
 
 def _tables(conn) -> set[str]:
@@ -119,6 +119,16 @@ def test_같은_thread_turn_중복_거부(catalog_db):
     with pytest.raises(sqlite3.IntegrityError):
         with catalog._connect() as conn:
             conn.execute(sql)
+
+
+def test_attempts_topic_label_열이_있다(catalog_db):
+    """004 — 재판정이 judge 프롬프트에 넣을 주제 문자열. topics 정규화 전까지의 유일한 기록."""
+    with catalog._connect() as conn:
+        conn.execute(
+            "INSERT INTO attempts (user_id, thread_id, turn_id, rule_version, created_at,"
+            " topic_label) VALUES (1, 't3', 'turn1', 2, 'T', 'LoRA')"
+        )
+        assert conn.execute("SELECT topic_label FROM attempts").fetchone()[0] == "LoRA"
 
 
 def test_attempts_accuracy_기본값_pending(catalog_db):

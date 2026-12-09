@@ -11,7 +11,7 @@ import sqlite3
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 
-from app.core import catalog
+from app.core import attempts, catalog
 
 logger = logging.getLogger(__name__)
 
@@ -32,9 +32,38 @@ def _now() -> str:
 async def _rejudge(job: dict) -> None:
     """judge가 전부 실패해 verdict NULL로 남은 답을 다시 판정한다.
 
-    지금은 스텁이다. 판정 레인이 attempts 행을 다시 판정하는 본체를 채운다.
+    **두 번 돌아도 안전하다.** 큐는 크래시 뒤 processing이던 작업을 다시 집으므로, 이미
+    판정이 채워진 행은 건드리지 않고 끝낸다(먼저 끝난 판정이 정답이다). 실패한 중간
+    상태는 없다 — 판정 결과 쓰기는 UPDATE 한 번이다.
+
+    질문을 다시 보낼 수 없는 지난 턴이라 꼬리질문은 만들지 않는다(followups를 상한으로
+    넣어 종결 판정만 받는다). 자료 대조·복습 반영은 이 작업의 일이 아니다.
     """
-    logger.info("rejudge 스텁 — job %s payload=%s", job["id"], job["payload"])
+    attempt_id = (job["payload"] or {}).get("attempt_id")
+    row = attempts.get(attempt_id) if attempt_id is not None else None
+    if row is None:
+        logger.warning("rejudge 대상 attempt가 없다: %s", attempt_id)
+        return
+    if row["verdict"] is not None:
+        logger.info("attempt %s는 이미 판정됨 — rejudge 건너뜀", attempt_id)
+        return
+
+    # 순환 import 방지 (chain → telemetry → catalog) + 임베딩·토치를 큐 기동 때 안 올리려고
+    from app.domain import rubric
+    from app.rag.chain import build_llm, decide, observe_turn
+
+    topic = row["topic_label"] or ""
+    wording = row["wording"] or ""
+    required = attempts.parse_dims(row["required_dims"])
+    # judge 호출은 동기·수 초 단위다 — 이벤트 루프를 막지 않게 스레드로 보낸다.
+    observation = await asyncio.to_thread(
+        observe_turn, build_llm(reasoning=False), topic, wording, "", wording, required,
+    )
+    result = decide(observation, rubric.MAX_FOLLOWUPS, topic, None, wording,
+                    rule_version=row["rule_version"])
+    attempts.finish(attempt_id, observation=observation, result=result)
+    logger.info("attempt %s 재판정 완료 — verdict=%s passed=%s",
+                attempt_id, result.outcome, result.passed)
 
 
 HANDLERS: dict[str, Handler] = {"rejudge": _rejudge}

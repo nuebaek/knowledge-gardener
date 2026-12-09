@@ -46,27 +46,43 @@ recall_question = rubric.recall_question
 
 def decide(r: RubricResult, followups: int, topic: str, next_topic: str | None,
            explanation: str = "", required_dims=None, rule_version: int = rubric.DEFAULT_RULE_VERSION):
-    """judge 관찰값(RubricResult) → 판정. 규칙 자체는 domain.rubric.decide가 가진다."""
-    obs = RubricObservation.of(r, required_dims)
+    """judge 관찰값 → 판정. 규칙 자체는 domain.rubric.decide가 가진다.
+
+    요구 차원이 이미 붙은 관찰(RubricObservation)을 그대로 받을 수 있다 — 저장된
+    `rubric_json`을 다시 판정할 때(재판정) LLM 없이 이 경로만 탄다.
+    """
+    obs = r if isinstance(r, RubricObservation) else RubricObservation.of(r, required_dims)
     return rubric.decide(
-        rule_version, obs.scores(), obs.required_dims, r.hedged,
-        skipped=r.skipped, on_topic=r.on_topic, followups=followups,
+        rule_version, obs.scores(), obs.required_dims, obs.hedged,
+        skipped=obs.skipped, on_topic=obs.on_topic, followups=followups,
         topic=topic, next_topic=next_topic, evidence=obs.evidence(), explanation=explanation,
     )
 
 
-def study_turn(llm, topic, next_topic, message, conversation, explanation=None, followups=0,
-               required_dims=None, rule_version: int = rubric.DEFAULT_RULE_VERSION) -> TurnResult:
+def observe_turn(llm, topic, message, conversation, explanation=None,
+                 required_dims=None) -> RubricObservation:
+    """judge를 한 번 부른다 — 관찰만. 판정은 decide()가 따로 한다.
+
+    관찰과 판정이 갈라진 이유: 그 사이에 사용자 답을 `attempts`에 먼저 저장해야 하고,
+    judge가 전부 실패한 턴은 저장된 답만 남기고 판정을 뒤로 미뤄야 한다.
+    judge에게 주는 스키마는 RubricResult 그대로다(프롬프트 불변) — 요구 차원은 코드가 붙인다.
+    """
     judge = apply_fallback(llm, lambda m: m.with_structured_output(RubricResult))
-    explanation = explanation or message
     messages = TURN_PROMPT.invoke({
         "topic": topic,
         "message": message,
-        "explanation": explanation,
+        "explanation": explanation or message,
         "conversation": conversation,
     }).to_messages()
-    return decide(judge.invoke(messages), followups, topic, next_topic, explanation,
-                  required_dims=required_dims, rule_version=rule_version)
+    return RubricObservation.of(judge.invoke(messages), required_dims)
+
+
+def study_turn(llm, topic, next_topic, message, conversation, explanation=None, followups=0,
+               required_dims=None, rule_version: int = rubric.DEFAULT_RULE_VERSION) -> TurnResult:
+    """관찰 + 판정을 한 번에 — 저장이 필요 없는 호출부(평가 스크립트 등)용."""
+    explanation = explanation or message
+    obs = observe_turn(llm, topic, message, conversation, explanation, required_dims)
+    return decide(obs, followups, topic, next_topic, explanation, rule_version=rule_version)
 
 
 @lru_cache(maxsize=1)
