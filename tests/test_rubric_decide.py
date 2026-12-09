@@ -1,8 +1,7 @@
 """루브릭 판정(decide) 단위 테스트 — LLM 관찰값을 받아 코드가 내리는 결정과 질문 문장만 검사한다.
 
-판정은 app/domain/rubric.py의 순수 함수로 옮겼다. 아래 "결정" 테스트들은 그 이전과 글자
-하나까지 같다 — 옮기기만 했고 동작은 바꾸지 않았다는 증거다. 파일 아래쪽에 규칙 함수를
-직접 부르는 테스트를 더했다.
+판정은 app/domain/rubric.py의 순수 함수에 있다. 기본값은 규칙 2(요구 차원 모두 2점)이고,
+규칙 1(네 점수 합계 >= 4)은 기존 평가 자료와 비교할 때 명시적으로 넘겨서 쓴다.
 """
 import pytest
 
@@ -20,8 +19,10 @@ def _r(depth=(2, 2, 0, 0), hedged=False, skipped=False, on_topic=True, evidence=
     )
 
 
-def _decide(r, followups=0, next_topic="dropout", explanation=""):
-    return decide(r, followups, "pooling", next_topic, explanation)
+def _decide(r, followups=0, next_topic="dropout", explanation="", required_dims=None,
+            rule_version=rubric.DEFAULT_RULE_VERSION):
+    return decide(r, followups, "pooling", next_topic, explanation,
+                  required_dims=required_dims, rule_version=rule_version)
 
 
 def test_defaults_match_design():
@@ -29,14 +30,19 @@ def test_defaults_match_design():
 
 
 def test_deep_confident_explanation_passes_and_asks_next_topic():
-    t = _decide(_r(depth=(2, 1, 1, 0)))
+    t = _decide(_r(depth=(2, 2, 1, 0)))  # 요구 차원(정의·원리) 둘 다 2점
     assert (t.verdict, t.passed, t.stay_on_topic, t.outcome) == ("explained", True, False, "explained")
     assert t.next_question == next_topic_question("dropout") and "dropout" in t.next_question
 
 
-def test_mechanism_zero_does_not_block_when_total_depth_passes():
-    """정의·비교형 개념(401 vs 403)은 원리가 0이어도 합계로 통과 — "원리 필수" 조건을 뺀 근거."""
-    assert _decide(_r(depth=(2, 0, 1, 2))).passed is True
+def test_rule2_blocks_what_rule1_passed_on_the_same_observation():
+    """합계 5로 규칙 1은 통과했던 관찰값 — 요구 차원인 원리가 0점이라 규칙 2는 더 묻는다.
+    같은 관찰값에 규칙만 바꿔 다시 판정할 수 있다는 뜻이기도 하다(LLM 재호출 없음)."""
+    r = _r(depth=(2, 0, 1, 2))
+    assert _decide(r, rule_version=1).passed is True
+    t = _decide(r, rule_version=2)
+    assert t.passed is False and t.stay_on_topic is True
+    assert rubric.FOLLOW_UP_ASK["mechanism"] in t.next_question
 
 
 def test_follow_up_targets_weakest_dim_and_quotes_users_own_words():
@@ -66,7 +72,7 @@ def test_follow_up_cap_records_shallow_confident_answer_as_seedling():
     assert t.stay_on_topic is False
     assert t.verdict == "explained"      # 태도 라벨은 그대로(평가 호환)
     assert t.outcome == "partial"        # 기록은 🌱
-    assert t.weak == ["mechanism", "connection"]
+    assert t.weak == ["definition", "mechanism"]  # 요구 차원만, 미관찰(적용·연결)은 제외
     assert "dropout" in t.next_question  # 다음 토픽으로 넘어간다
 
 
@@ -91,10 +97,15 @@ def _scores(depth):
     return dict(zip(rubric.DIMS, depth))
 
 
-def test_default_rule_is_the_sum_rule():
-    """기본값은 지금까지와 같은 규칙 1 — 이 커밋은 판정을 바꾸지 않는다."""
-    assert rubric.DEFAULT_RULE_VERSION == 1
-    assert _decide(_r()).rule_version == 1
+def test_product_default_is_rule2():
+    assert rubric.DEFAULT_RULE_VERSION == 2
+    assert rubric.DEFAULT_REQUIRED_DIMS == ("definition", "mechanism")  # 처음 보는 주제
+
+
+def test_every_result_carries_the_rule_it_was_judged_by():
+    assert _decide(_r()).rule_version == 2
+    assert _decide(_r(), rule_version=1).rule_version == 1
+    assert _decide(_r(skipped=True), rule_version=1).rule_version == 1
 
 
 @pytest.mark.parametrize("depth,passed", [
@@ -140,3 +151,54 @@ def test_observation_keeps_the_dims_the_question_asked_for():
     assert obs.scores() == {"definition": 2, "mechanism": 1, "application": 0, "connection": 0}
     assert obs.evidence()["definition"] == "풀링은"
     assert RubricObservation.of(_r()).required_dims == []  # 안 주면 비워 둔다
+
+
+# --- 규칙 2: 요구 차원만 보고, 요구하지 않은 차원은 미관찰 ----------------------
+
+@pytest.mark.parametrize("depth,passed", [
+    ((2, 2, 0, 0), True),    # 요구 차원 둘 다 2점 — 적용·연결 0점은 미관찰이라 무관
+    ((2, 2, 1, 1), True),
+    ((2, 1, 0, 0), False),   # 원리 1점
+    ((2, 0, 1, 2), False),   # 합계로는 통과였지만 원리 0점
+    ((1, 1, 1, 1), False),   # 합계 4지만 2점이 하나도 없다
+])
+def test_rule2_needs_every_required_dim_at_two(depth, passed):
+    assert rubric.is_passed(2, _scores(depth), ("definition", "mechanism")) is passed
+
+
+def test_rule2_scope_follows_the_question():
+    """적용·연결을 묻는 복습 질문에서는 정의·원리가 0점이어도 통과한다."""
+    scores = _scores((0, 0, 2, 2))
+    assert rubric.is_passed(2, scores, ("application", "connection")) is True
+    assert rubric.is_passed(2, scores, ("definition",)) is False
+
+
+def test_rule2_counts_a_dim_the_judge_omitted_as_zero():
+    """judge가 한 차원을 빼먹어도 통과로 새지 않는다."""
+    assert rubric.is_passed(2, {"definition": 2}, ("definition", "mechanism")) is False
+
+
+def test_unrequired_dims_are_unobserved_not_zero():
+    observed = rubric.observed_scores(_scores((2, 1, 0, 0)), ("definition", "mechanism"))
+    assert observed == {"definition": 2, "mechanism": 1, "application": None, "connection": None}
+
+
+def test_rule2_weak_dims_and_follow_up_stay_inside_the_question():
+    """미관찰 차원은 복습 대상도, 꼬리질문 대상도 아니다 — 0점이라도."""
+    scores = _scores((1, 2, 0, 0))
+    assert rubric.weak_dims(2, scores, ("definition", "mechanism")) == ["definition"]
+    assert rubric.weakest_dim(2, scores, ("definition", "mechanism")) == "definition"
+
+
+def test_unrequired_dim_at_zero_does_not_block_pass():
+    t = _decide(_r(depth=(2, 2, 0, 0)), required_dims=["definition", "mechanism"])
+    assert t.passed is True and t.weak == []
+
+
+def test_connection_quote_is_kept_even_when_connection_is_not_scored():
+    """'연결'을 요구하지 않은 질문에서도 관계 인용은 남는다 — 개념 지도 실선의 재료."""
+    obs = RubricObservation.of(_r(depth=(2, 2, 0, 0), evidence=("", "", "", "dropout이랑 달라서")),
+                               ["definition", "mechanism"])
+    assert obs.observed()["connection"] is None          # 점수는 미관찰
+    assert obs.connection_quote == "dropout이랑 달라서"   # 인용은 보존
+    assert rubric.connection_quote(obs.evidence()) == "dropout이랑 달라서"

@@ -66,7 +66,7 @@ class TurnResult(BaseModel):
     next_question: str | None = None
     passed: bool = True
     weak: list[str] = []
-    rule_version: Literal[1, 2] = 1  # 1 = 합계 >= 4 (지금까지), 2 = 요구 차원 모두 2점
+    rule_version: Literal[1, 2] = 2  # 1 = 합계 >= 4 (기존 평가 자료), 2 = 요구 차원 모두 2점
 
     @property
     def outcome(self) -> str:

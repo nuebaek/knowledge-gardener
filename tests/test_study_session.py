@@ -137,7 +137,7 @@ def test_study_node_stays_on_topic_without_touching_pending_when_deepening():
     """stay_on_topic=True면: pending/answered/seedlings는 안 건드리고 버퍼(current_explanation)만 쌓는다.
     (건드리면 파고드는 도중에 토픽이 끝난 걸로 잘못 기록되는 버그가 된다.)"""
     study_node = _study_node_with(
-        _rubric(depth=(1, 1, 0, 0))  # 깊이 2 < 4 → 꼬리질문
+        _rubric(depth=(1, 1, 0, 0))  # 요구 차원(정의·원리)이 1점 → 꼬리질문
     )
     state = {"messages": [HumanMessage("추론은 prefill과 decode로 나뉘어")],
              "pending": ["LLM Inference"], "answered": [], "seedlings": []}
@@ -190,7 +190,7 @@ def test_study_node_stops_following_up_at_cap_and_records_weak_dims():
     assert out["seedlings"] == [{
         "topic": "Docker",
         "user_wording": "첫 시도\n두 번째 시도\n세 번째 시도",
-        "weak": ["mechanism", "connection"],
+        "weak": ["definition", "mechanism"],  # 규칙 2 — 요구 차원만, 미관찰은 제외
     }]
     assert out["followups"] == 0
 
