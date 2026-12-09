@@ -2,6 +2,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+DIMS = ("definition", "mechanism", "application", "connection")  # 채점 네 차원(정의·원리·적용·연결)
+
 
 class TopicList(BaseModel):
     topics: list[str]
@@ -25,6 +27,38 @@ class RubricResult(BaseModel):
     connection: DimScore
 
 
+class RubricObservation(RubricResult):
+    """저장·판정용 관찰 기록 = judge가 채운 RubricResult + 그 질문이 요구한 차원.
+
+    `required_dims`는 질문 템플릿이 코드로 넣는다. judge에게 주는 스키마(= 프롬프트)는
+    RubricResult 그대로 유지해, 요구 차원을 도입해도 저장된 평가 자료를 다시 돌리지
+    않아도 되게 했다. 규칙 2에서 요구하지 않은 차원의 점수는 `미관찰`(None)이고 0점이
+    아니다 — observed()로 꺼낸다.
+    """
+    required_dims: list[str] = []  # 빈 값 = rubric.DEFAULT_REQUIRED_DIMS
+
+    @classmethod
+    def of(cls, result: RubricResult, required_dims: list[str] | None = None) -> "RubricObservation":
+        return cls(**result.model_dump(), required_dims=list(required_dims or []))
+
+    def scores(self) -> dict[str, int]:
+        """judge가 관찰한 네 차원의 원점수(판정 입력)."""
+        return {d: getattr(self, d).score for d in DIMS}
+
+    def evidence(self) -> dict[str, str]:
+        return {d: getattr(self, d).evidence for d in DIMS}
+
+    def observed(self) -> dict[str, int | None]:
+        """요구하지 않은 차원은 None(미관찰) — 기록·표시용."""
+        from app.domain import rubric
+        return rubric.observed_scores(self.scores(), self.required_dims)
+
+    @property
+    def connection_quote(self) -> str:
+        """'연결'을 요구하지 않은 질문에서도 늘 남는 관계 인용 — 지도 실선의 재료."""
+        return (self.connection.evidence or "").strip()
+
+
 class TurnResult(BaseModel):
     """study_node가 소비하는 결정. verdict는 태도(확신)만 — 통과 여부는 passed."""
     verdict: Literal["explained", "partial", "skip"]
@@ -32,6 +66,7 @@ class TurnResult(BaseModel):
     next_question: str | None = None
     passed: bool = True
     weak: list[str] = []
+    rule_version: Literal[1, 2] = 1  # 1 = 합계 >= 4 (지금까지), 2 = 요구 차원 모두 2점
 
     @property
     def outcome(self) -> str:

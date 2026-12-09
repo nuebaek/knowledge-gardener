@@ -1,6 +1,14 @@
-"""루브릭 판정(decide) 단위 테스트 — LLM 관찰값을 받아 코드가 내리는 결정과 질문 문장만 검사한다."""
+"""루브릭 판정(decide) 단위 테스트 — LLM 관찰값을 받아 코드가 내리는 결정과 질문 문장만 검사한다.
+
+판정은 app/domain/rubric.py의 순수 함수로 옮겼다. 아래 "결정" 테스트들은 그 이전과 글자
+하나까지 같다 — 옮기기만 했고 동작은 바꾸지 않았다는 증거다. 파일 아래쪽에 규칙 함수를
+직접 부르는 테스트를 더했다.
+"""
+import pytest
+
+from app.domain import rubric
 from app.rag.chain import MAX_FOLLOWUPS, PASS_DEPTH, decide, next_topic_question
-from app.schemas.rag import DimScore, RubricResult
+from app.schemas.rag import DimScore, RubricObservation, RubricResult
 
 
 def _r(depth=(2, 2, 0, 0), hedged=False, skipped=False, on_topic=True, evidence=("", "", "", "")):
@@ -75,3 +83,60 @@ def test_skip_moves_on_without_follow_up():
 
 def test_last_topic_has_no_next_question():
     assert _decide(_r(), next_topic=None).next_question is None
+
+
+# --- 규칙 함수 직접 호출 (LLM 관찰값을 흉내내지 않고 점수만 넣는다) -------------
+
+def _scores(depth):
+    return dict(zip(rubric.DIMS, depth))
+
+
+def test_default_rule_is_the_sum_rule():
+    """기본값은 지금까지와 같은 규칙 1 — 이 커밋은 판정을 바꾸지 않는다."""
+    assert rubric.DEFAULT_RULE_VERSION == 1
+    assert _decide(_r()).rule_version == 1
+
+
+@pytest.mark.parametrize("depth,passed", [
+    ((2, 2, 0, 0), True),    # 합계 4 = 기준선
+    ((2, 0, 1, 2), True),    # 합계 5 — 원리가 0점이어도 통과
+    ((1, 1, 1, 1), True),    # 합계 4
+    ((2, 1, 0, 0), False),   # 합계 3
+    ((0, 0, 0, 0), False),
+])
+def test_rule1_is_the_sum_of_four_scores(depth, passed):
+    assert rubric.is_passed(1, _scores(depth)) is passed
+
+
+def test_rule1_weak_dims_are_the_lowest_scoring_ones():
+    """규칙 1에는 요구 차원 개념이 없다 — 최저점 차원을 복습 대상으로 남긴다."""
+    assert rubric.weak_dims(1, _scores((1, 0, 1, 0))) == ["mechanism", "connection"]
+    assert rubric.weak_dims(1, _scores((2, 2, 2, 2))) == []  # 다 2점이면 약한 항목 없음
+
+
+def test_rule1_follow_up_dim_is_the_lowest_of_all_four():
+    assert rubric.weakest_dim(1, _scores((2, 0, 1, 0))) == "mechanism"  # 동점(0)이면 원리를 먼저
+    assert rubric.weakest_dim(1, _scores((0, 2, 2, 2))) == "definition"
+
+
+def test_unknown_rule_version_is_rejected():
+    """오타난 규칙 번호가 조용히 통과/미통과로 떨어지지 않게 한다."""
+    with pytest.raises(ValueError):
+        rubric.is_passed(3, _scores((2, 2, 2, 2)))
+
+
+def test_required_dims_are_normalized():
+    """요구 차원은 DIMS 순서로 정리하고, 비었거나 모르는 이름이면 기본값으로 돌아간다."""
+    assert rubric.required_dims(["connection", "definition"]) == ("definition", "connection")
+    for dims in (None, (), ["nonsense"]):
+        assert rubric.required_dims(dims) == rubric.DEFAULT_REQUIRED_DIMS
+
+
+def test_observation_keeps_the_dims_the_question_asked_for():
+    """judge 스키마(RubricResult)는 그대로 두고, 요구 차원은 코드가 기록에 붙인다."""
+    obs = RubricObservation.of(_r(depth=(2, 1, 0, 0), evidence=("풀링은", "", "", "")),
+                               ["definition", "mechanism"])
+    assert obs.required_dims == ["definition", "mechanism"]
+    assert obs.scores() == {"definition": 2, "mechanism": 1, "application": 0, "connection": 0}
+    assert obs.evidence()["definition"] == "풀링은"
+    assert RubricObservation.of(_r()).required_dims == []  # 안 주면 비워 둔다
