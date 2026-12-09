@@ -39,6 +39,9 @@ DIMS = ("definition", "mechanism", "application", "connection")
 # 깊이 합(0~8) 기준선. 라벨 54건에서 "원리 필수" 조건은 정의·비교형 개념(401 vs 403 등)을
 # 부당하게 막아(explained 6건) 뺐다 — 합계만 본다.
 PASS_DEPTH = int(os.getenv("PASS_DEPTH", "4"))
+# decide()의 판정 규칙 버전. 규칙이나 PASS_DEPTH를 바꾸면 올린다 — 이게 안 올라가면
+# 규칙이 다른 두 실행의 지표가 같은 라벨로 섞여 비교가 조용히 무의미해진다.
+RULE_VERSION = 1
 MAX_FOLLOWUPS = 2  # 같은 토픽 꼬리질문 상한 — 없으면 judge가 계속 얕다고 할 때 무한 질문
 
 
