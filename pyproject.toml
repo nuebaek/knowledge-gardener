@@ -29,6 +29,7 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+    "psutil>=6.1.0",  # 메모리 예산 측정 전용 — 배포 이미지는 --no-dev로 빌드된다
     "pytest>=9.1.1",
 ]
 

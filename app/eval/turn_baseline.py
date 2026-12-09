@@ -270,6 +270,8 @@ def main(argv=None) -> int:
     parser.add_argument("--pace", type=float, default=DEFAULT_PACE_S,
                         help=f"턴 사이 간격(초). 분당 호출 제한 대비 (기본 {DEFAULT_PACE_S})")
     parser.add_argument("--dry-run", action="store_true", help="예상 호출 수만 찍고 끝낸다")
+    parser.add_argument("--no-memory", action="store_true",
+                        help="메모리 예산 측정을 건너뛴다 (psutil이 없을 때)")
     args = parser.parse_args(argv)
 
     planned = expected_calls(SCENARIOS, args.repeats)
@@ -286,18 +288,39 @@ def main(argv=None) -> int:
 
     from app.rag.chain import RULE_VERSION, _model_name, build_llm
 
+    # 메모리는 모델이 올라가기 전에 먼저 재야 한다 — 그래프를 빌드한 뒤에 재면
+    # 앱 유휴 몫과 모델 몫을 가를 수 없다.
+    sample = None
+    if not args.no_memory:
+        from app.eval import memory_budget
+        try:
+            sample = memory_budget.measure_app_idle()
+        except ImportError:
+            print("psutil이 없어 메모리 측정을 건너뛴다 (uv sync로 dev 의존성 설치)",
+                  file=sys.stderr)
+
     print("그래프 빌드 중 (임베딩 · 리랭커 로드)...")
     graph = _build_graph()
+    if sample is not None:
+        memory_budget.measure_models_loaded(sample)
 
     print("실행 시작")
     prefix, turn_ms = run_scenarios(graph, SCENARIOS, args.repeats, pace_s=args.pace)
     nodes, calls = fetch_rows(prefix, turn_ms)
     metrics = compute_metrics(turn_ms, nodes, calls)
-    run_id = record_eval_run(SUITE, metrics, model=_model_name(build_llm()),
-                             rule_version=RULE_VERSION)
+    model = _model_name(build_llm())
+    run_id = record_eval_run(SUITE, metrics, model=model, rule_version=RULE_VERSION)
 
     print(f"\n## 레이턴시 기준선 (eval_runs id={run_id})\n")
     print(format_latency_table(metrics))
+
+    if sample is not None:
+        data = memory_budget.budget(memory_budget.finish(sample))
+        mem_id = memory_budget.record(data, git_sha=_git_sha(),
+                                      prompt_hash=prompt_fingerprint(), model=model,
+                                      rule_version=RULE_VERSION)
+        print(f"\n## 메모리 예산 (eval_runs id={mem_id})\n")
+        print(memory_budget.format_budget_table(data))
     return 0
 
 
