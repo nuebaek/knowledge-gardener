@@ -17,7 +17,7 @@ def _seed(base, rel, content, doc_type, source_type, title):
     path = base / rel
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
-    catalog.upsert_document(path, source_type=source_type, doc_type=doc_type, title=title)
+    catalog.upsert_document(catalog.DEFAULT_USER_ID, path, source_type=source_type, doc_type=doc_type, title=title)
     return rel
 
 

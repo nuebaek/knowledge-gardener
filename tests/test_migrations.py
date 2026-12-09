@@ -37,7 +37,7 @@ EXPECTED_TABLES = {
     "llm_calls", "node_spans", "eval_runs",
 }
 
-LATEST_VERSION = 2
+LATEST_VERSION = 3
 
 
 def _tables(conn) -> set[str]:
@@ -61,6 +61,13 @@ def test_WAL과_busy_timeout(catalog_db):
         assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
 
 
+def test_documents_fts에_user_id가_있다(catalog_db):
+    """003이 FTS 테이블을 user_id 있는 것으로 갈아끼운다 — ALTER로는 못 넣는 컬럼."""
+    with catalog._connect() as conn:
+        columns = {r[1] for r in conn.execute("PRAGMA table_info(documents_fts)")}
+        assert {"source_path", "user_id", "title", "body"} <= columns
+
+
 def test_마이그레이션_도입_전_DB_업그레이드(catalog_db):
     """user_version=0 + 기존 스키마 + 행 몇 개 → 행이 살아남고 user_id가 채워진다."""
     conn = sqlite3.connect(catalog.DB_PATH)
@@ -69,6 +76,10 @@ def test_마이그레이션_도입_전_DB_업그레이드(catalog_db):
         "INSERT INTO documents (source_path, title, source_type, doc_type, content_hash,"
         " char_count, created_at, updated_at) VALUES (?, ?, 'writer', 'til', 'h', 1, 'T', 'T')",
         [("a.md", "A"), ("b.md", "B")],
+    )
+    conn.executemany(
+        "INSERT INTO documents_fts (source_path, title, body) VALUES (?, ?, ?)",
+        [("a.md", "A", "본문 에이"), ("b.md", "B", "본문 비")],
     )
     conn.commit()
     assert conn.execute("PRAGMA user_version").fetchone()[0] == 0
@@ -79,6 +90,13 @@ def test_마이그레이션_도입_전_DB_업그레이드(catalog_db):
         rows = conn.execute("SELECT source_path, user_id FROM documents ORDER BY source_path").fetchall()
         assert [(r["source_path"], r["user_id"]) for r in rows] == [("a.md", 1), ("b.md", 1)]
         assert EXPECTED_TABLES <= _tables(conn)
+        # 003은 FTS 테이블을 새로 만들어 행을 옮긴다 — 본문이 날아가면 전문 검색이 조용히 빈다
+        fts = conn.execute(
+            "SELECT source_path, user_id, body FROM documents_fts ORDER BY source_path"
+        ).fetchall()
+        assert [(r["source_path"], r["user_id"], r["body"]) for r in fts] == [
+            ("a.md", 1, "본문 에이"), ("b.md", 1, "본문 비")
+        ]
 
 
 def test_두_번_돌려도_no_op(catalog_db):

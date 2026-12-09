@@ -176,7 +176,9 @@ def save_docs(dir, filename, entry, body, title, overwrite: bool = False) -> Pat
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(content, encoding="utf-8")
-    catalog.upsert_document(out_path, source_type="writer", doc_type=dir, title=title)
+    catalog.upsert_document(
+        catalog.DEFAULT_USER_ID, out_path, source_type="writer", doc_type=dir, title=title
+    )
     return out_path
 
 

@@ -44,7 +44,10 @@ def main() -> None:
         try:
             result = md.convert(str(src))
             out.write_text(result.text_content, encoding="utf-8")
-            catalog.upsert_document(out, source_type="ingest", doc_type="processed", title=_title(out.stem))
+            catalog.upsert_document(
+                catalog.DEFAULT_USER_ID, out, source_type="ingest",
+                doc_type="processed", title=_title(out.stem),
+            )
             print(f"  ✓ {rel} → {out.relative_to(OUT_DIR)}")
             ok += 1
         except Exception as e:

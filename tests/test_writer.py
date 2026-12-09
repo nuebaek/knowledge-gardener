@@ -57,5 +57,5 @@ def test_write_weekly_note_regenerate_does_not_duplicate(isolated_writer, monkey
 
     from app.core import catalog
 
-    rows = catalog.list_documents(doc_type="weeklynote")
+    rows = catalog.list_documents(catalog.DEFAULT_USER_ID, doc_type="weeklynote")
     assert len(rows) == 1

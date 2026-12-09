@@ -28,7 +28,6 @@ load_dotenv()
 
 logger = logging.getLogger(__name__)
 
-CHROMA_COLLECTION = "cs231n_v2"
 EMBED_MODEL = os.getenv("EMBED_MODEL", "dragonkue/multilingual-e5-small-ko-v2")
 TOP_K = 5
 RELEVANCE_THRESHOLD = float(os.getenv("RELEVANCE_THRESHOLD", "0.47"))
@@ -152,28 +151,39 @@ def _make_splitters():
     return header_splitter, char_splitter
 
 
-def _split_path(path, header_splitter, char_splitter) -> list:
-    # source는 sync_index()의 delete(where={"source": ...})와 맞아야 하므로 상대경로 유지.
+def _row_value(row, key):
+    """sqlite3.Row와 평범한 dict를 함께 받는다 — 평가 스크립트는 dict로 행을 만든다."""
+    try:
+        return row[key]
+    except (IndexError, KeyError):
+        return None
+
+
+def _split_path(path, header_splitter, char_splitter, content_hash=None) -> list:
+    # source는 카탈로그의 source_path와 같은 상대경로여야 한다(리비전 검증이 둘을 맞춰 본다).
     source = path.resolve().relative_to(PROJECT_ROOT.resolve()).as_posix()
     sections = header_splitter.split_text(path.read_text(encoding="utf-8"))
     for sec in sections:
         sec.metadata["source"] = source
+        if content_hash is not None:
+            sec.metadata["content_hash"] = content_hash
     chunks = char_splitter.split_documents(sections)
     for chunk in chunks:
         inject_header_context(chunk)
     return chunks
 
 
-def load_split_docs(rows=None):
+def load_split_docs(rows):
+    """카탈로그 행 목록을 청크로 쪼갠다. 행은 호출하는 쪽이 사용자별로 골라 넘긴다."""
     header_splitter, char_splitter = _make_splitters()
-    if rows is None:
-        rows = catalog.list_documents()
     split_docs = []
     for row in rows:
         path = PROJECT_ROOT / row["source_path"]
         if not path.exists():
             continue
-        split_docs.extend(_split_path(path, header_splitter, char_splitter))
+        split_docs.extend(_split_path(
+            path, header_splitter, char_splitter, _row_value(row, "content_hash"),
+        ))
     return split_docs
 
 
@@ -189,52 +199,6 @@ def inject_header_context(doc) -> None:
     prefix = section_path(doc.metadata)
     if prefix and not doc.page_content.lstrip().startswith("#"):
         doc.page_content = f"{prefix}\n\n{doc.page_content}"
-
-
-def sync_index(vectorstore) -> int:
-    header_splitter, char_splitter = _make_splitters()
-    pending = catalog.pending_reindex()
-    for row in pending:
-        path = PROJECT_ROOT / row["source_path"]
-        if not path.exists():
-            continue
-        vectorstore.delete(where={"source": row["source_path"]})
-        chunks = _split_path(path, header_splitter, char_splitter)
-        if chunks:
-            vectorstore.add_documents(chunks)
-        catalog.mark_indexed(row["source_path"])
-    return len(pending)
-
-
-_vectorstore_cache: dict = {}
-
-
-def get_vectorstore(embeddings, collection: str = CHROMA_COLLECTION):
-    if collection in _vectorstore_cache:
-        return _vectorstore_cache[collection]
-    vectorstore = _build_vectorstore(embeddings, collection)
-    _vectorstore_cache[collection] = vectorstore
-    return vectorstore
-
-
-def _build_vectorstore(embeddings, collection: str) -> "Chroma":
-    client = build_chroma_client()
-    existing = {c.name for c in client.list_collections()}
-    if collection in existing and client.get_collection(collection).count() > 0:
-        vectorstore = Chroma(client=client, collection_name=collection, embedding_function=embeddings)
-        sync_index(vectorstore)
-        return vectorstore
-
-    if collection in existing:
-        client.delete_collection(collection)
-
-    rows = catalog.list_documents()
-    vectorstore = Chroma.from_documents(
-        load_split_docs(rows), embeddings, client=client, collection_name=collection,
-    )
-    for row in rows:
-        catalog.mark_indexed(row["source_path"])
-    return vectorstore
 
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9가-힣]+")
@@ -307,10 +271,14 @@ def rerank_docs(reranker, query: str, dense_docs: list, bm25_docs: list, k: int)
     return [doc for doc, _ in ranked], [float(score) for _, score in ranked]
 
 
-def search_source_paths(query: str, k: int = TOP_K) -> list[str]:
-    vectorstore = get_vectorstore(build_embeddings())
-    docs = vectorstore.similarity_search(query, k=k)
-    return _extract_sources(docs)
+def search_source_paths(user_id: int, query: str, k: int = TOP_K) -> list[str]:
+    """그 사용자의 활성 리비전에서만 찾는다. 리비전이 없으면 결과도 없다."""
+    from app.core import index  # 순환 import 방지 (index가 chain의 청크·BM25를 쓴다)
+
+    revision = index.open_active(user_id, build_embeddings())
+    if revision is None:
+        return []
+    return _extract_sources(revision.vectorstore.similarity_search(query, k=k))
 
 
 def _provider() -> str:
@@ -478,9 +446,10 @@ def _extract_sources(docs):
 
 
 def ingest():
-    embeddings = build_embeddings()
-    vectorstore = get_vectorstore(embeddings)
-    print(f"인덱싱 완료: {vectorstore._collection.count()}개 청크")
+    from app.core import index
+
+    rev = index.build_revision(catalog.DEFAULT_USER_ID, build_embeddings())
+    print(f"인덱싱 완료: 활성 리비전 r{rev}")
 
 
 if __name__ == "__main__":

@@ -77,17 +77,18 @@ def _to_summary(row) -> DocumentSummary | None:
 
 
 def get_corpus() -> CorpusResponse:
-    rows = catalog.list_documents(doc_type="processed")
+    rows = catalog.list_documents(catalog.DEFAULT_USER_ID, doc_type="processed")
     return CorpusResponse(count=len(rows), topics=[r["title"] for r in rows])
 
 
 def list_documents(doc_type: str | None = None, tag: str | None = None) -> list[DocumentSummary]:
-    summaries = (_to_summary(row) for row in catalog.list_documents(doc_type=doc_type, tag=tag))
+    summaries = (_to_summary(row) for row in catalog.list_documents(
+        catalog.DEFAULT_USER_ID, doc_type=doc_type, tag=tag))
     return [s for s in summaries if s is not None]
 
 
 def get_document(doc_id: str) -> DocumentDetail:
-    row = catalog.get_document(doc_id)
+    row = catalog.get_document(catalog.DEFAULT_USER_ID, doc_id)
     if row is None:
         raise HTTPException(status_code=404, detail="문서를 찾을 수 없습니다.")
     raw = _resolve(doc_id).read_text(encoding="utf-8")
@@ -104,13 +105,13 @@ def get_document(doc_id: str) -> DocumentDetail:
 
 
 def add_tag(doc_id: str, name: str) -> list[str]:
-    if catalog.get_document(doc_id) is None:
+    if catalog.get_document(catalog.DEFAULT_USER_ID, doc_id) is None:
         raise HTTPException(status_code=404, detail="문서를 찾을 수 없습니다.")
     return catalog.add_tag(doc_id, name.strip())
 
 
 def remove_tag(doc_id: str, name: str) -> list[str]:
-    if catalog.get_document(doc_id) is None:
+    if catalog.get_document(catalog.DEFAULT_USER_ID, doc_id) is None:
         raise HTTPException(status_code=404, detail="문서를 찾을 수 없습니다.")
     return catalog.remove_tag(doc_id, name)
 
@@ -126,9 +127,9 @@ def search_documents(query: str, limit: int = 20) -> SearchResponse:
     q_lower = q.lower()
 
     if len(q) >= 3:
-        rows = catalog.fts_search(q, limit=limit * 5)
+        rows = catalog.fts_search(catalog.DEFAULT_USER_ID, q, limit=limit * 5)
     else:
-        rows = catalog.list_documents()
+        rows = catalog.list_documents(catalog.DEFAULT_USER_ID)
 
     hits: list[SearchHit] = []
     for row in rows:
