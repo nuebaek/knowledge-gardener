@@ -107,12 +107,12 @@ def test_table_says_peak_overlaps_the_rows_above():
 
 def test_table_explains_a_load_transient_peak():
     data = mb.budget(_sample(peak_after_models=1800 * mb.MB, peak=1800 * mb.MB))
-    assert "로드 중" in mb.format_budget_table(data)
+    assert "모델 로드 시점에 이미 찍혔다" in mb.format_budget_table(data)
 
 
 def test_table_omits_transient_note_when_run_grew():
     data = mb.budget(_sample(peak_after_models=1000 * mb.MB, peak=1800 * mb.MB))
-    assert "로드 중" not in mb.format_budget_table(data)
+    assert "모델 로드 시점에 이미 찍혔다" not in mb.format_budget_table(data)
 
 
 def test_table_warns_local_llm_not_attached():
