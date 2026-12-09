@@ -117,12 +117,16 @@ def summarize(values) -> dict | None:
     }
 
 
-def compute_metrics(turn_ms: dict, node_rows, call_rows) -> dict:
+def compute_metrics(turn_ms: dict, node_rows, call_rows, *, failed_turns: int = 0) -> dict:
     """`turn_ms`(turn_id → 벽시계 ms) · `node_spans` 행 · `llm_calls` 행에서 지표를 만든다.
 
     턴 전체 지연을 node_spans 합이 아니라 러너가 잰 벽시계로 쓰는 이유: agent의 도구 안에서
     RAG 그래프가 중첩 실행되므로(tools 스팬이 retrieve·generate 스팬을 품는다) 스팬을 더하면
     같은 시간을 두 번 센다.
+
+    `turn_ms`에는 성공한 턴만 들어온다. 실패 수를 `failed_turns`로 따로 받아 지표에 남기는
+    이유: 이게 없으면 "턴 14개 중 12개가 터진 실행"과 "전부 성공한 빠른 실행"이 같은
+    metrics_json으로 보인다.
     """
     by_node: dict[str, list] = {}
     for row in node_rows:
@@ -131,6 +135,8 @@ def compute_metrics(turn_ms: dict, node_rows, call_rows) -> dict:
     calls = list(call_rows)
     schema_rows = [c for c in calls if c["schema_ok"] is not None]
     return {
+        "total_turns": len(turn_ms) + failed_turns,
+        "failed_turns": failed_turns,
         "turn_ms": summarize(turn_ms.values()),
         "node_ms": {node: summarize(v) for node, v in sorted(by_node.items())},
         "llm": {
@@ -174,16 +180,22 @@ def prompt_fingerprint() -> str:
 
 
 def run_scenarios(graph, scenarios, repeats: int, *, pace_s: float = 0.0,
-                  thread_prefix: str | None = None) -> tuple[str, dict]:
-    """시나리오를 돌리고 (thread_prefix, turn_id → 벽시계 ms)를 돌려준다.
+                  thread_prefix: str | None = None) -> tuple[str, dict, int]:
+    """시나리오를 돌리고 (thread_prefix, turn_id → 벽시계 ms, 실패한 턴 수)를 돌려준다.
 
     thread_id에 실행마다 다른 접두사를 붙이는 이유: 같은 DB에 과거 실행과 실사용 턴이
     섞여 있으므로, 이 실행이 만든 행만 골라내려면 이름으로 구분해야 한다.
+
+    **실패한 턴의 시간은 turn_ms에 넣지 않는다.** 터진 턴은 보통 가장 빨리 끝나는데
+    (모든 모델이 429를 던지면 왕복 없이 즉시 돌아온다) 그 시간을 섞으면 p50이 끌려
+    내려가 기준선이 실제보다 빨라 보인다. 대신 실패 수를 따로 세서 지표에 남긴다 —
+    실패를 조용히 버리면 "빠른 기준선"과 "대부분 실패한 기준선"이 구분되지 않는다.
     """
     prefix = thread_prefix or f"baseline-{uuid.uuid4().hex[:8]}"
     from app.services.rag_service import converse
 
     turn_ms: dict[str, int] = {}
+    failed_turns = 0
     for rep in range(repeats):
         for scenario in scenarios:
             thread_id = f"{prefix}-{scenario.name}-r{rep}"
@@ -194,13 +206,16 @@ def run_scenarios(graph, scenarios, repeats: int, *, pace_s: float = 0.0,
                 try:
                     converse(graph, turn.message, thread_id, selected, turn_id=turn_id)
                 except Exception as exc:  # 한 턴이 죽어도 남은 시나리오는 계속 재야 한다
-                    print(f"  ! {scenario.name} r{rep} 턴{index + 1} 실패: "
+                    failed_turns += 1
+                    print(f"  ! {scenario.name} r{rep} 턴{index + 1} 실패 "
+                          f"({round((time.perf_counter() - start) * 1000)}ms, 지표에서 제외): "
                           f"{type(exc).__name__}: {exc}", file=sys.stderr)
-                turn_ms[turn_id] = round((time.perf_counter() - start) * 1000)
+                else:
+                    turn_ms[turn_id] = round((time.perf_counter() - start) * 1000)
                 if pace_s:
                     time.sleep(pace_s)
             print(f"  · {thread_id} ({len(scenario)}턴)")
-    return prefix, turn_ms
+    return prefix, turn_ms, failed_turns
 
 
 def fetch_rows(prefix: str, turn_ids) -> tuple[list, list]:
@@ -236,7 +251,13 @@ def record_eval_run(suite: str, metrics: dict, *, model: str | None,
 # ---------------- 출력 ----------------
 
 def format_latency_table(metrics: dict) -> str:
-    lines = ["| 구간 | n | p50 (ms) | p95 (ms) |", "|---|---:|---:|---:|"]
+    failed = metrics["failed_turns"]
+    lines = [
+        f"턴 {metrics['total_turns']}개 중 성공 {metrics['total_turns'] - failed}개"
+        f" · 실패 {failed}개" + (" (실패 턴은 아래 지연 지표에서 제외)" if failed else ""),
+        "",
+        "| 구간 | n | p50 (ms) | p95 (ms) |", "|---|---:|---:|---:|",
+    ]
     turn = metrics["turn_ms"]
     if turn:
         lines.append(f"| **턴 전체** | {turn['n']} | {turn['p50']} | {turn['p95']} |")
@@ -306,9 +327,10 @@ def main(argv=None) -> int:
         memory_budget.measure_models_loaded(sample)
 
     print("실행 시작")
-    prefix, turn_ms = run_scenarios(graph, SCENARIOS, args.repeats, pace_s=args.pace)
+    prefix, turn_ms, failed_turns = run_scenarios(graph, SCENARIOS, args.repeats,
+                                                  pace_s=args.pace)
     nodes, calls = fetch_rows(prefix, turn_ms)
-    metrics = compute_metrics(turn_ms, nodes, calls)
+    metrics = compute_metrics(turn_ms, nodes, calls, failed_turns=failed_turns)
     model = _model_name(build_llm())
     run_id = record_eval_run(SUITE, metrics, model=model, rule_version=DEFAULT_RULE_VERSION)
 

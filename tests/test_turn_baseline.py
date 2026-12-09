@@ -4,6 +4,7 @@
 여기서는 가짜 LLM으로 같은 코드를 돌려 네트워크 없이 배선과 산수를 검사한다.
 """
 import json
+import time
 
 import pytest
 
@@ -121,7 +122,7 @@ def fake_graph(isolated_writer, monkeypatch):
 
 
 def test_run_scenarios_fills_spans_and_calls(fake_graph):
-    prefix, turn_ms = tb.run_scenarios(fake_graph, tb.SCENARIOS[:1], 1)
+    prefix, turn_ms, _ = tb.run_scenarios(fake_graph, tb.SCENARIOS[:1], 1)
     nodes, calls = tb.fetch_rows(prefix, turn_ms)
 
     assert len(turn_ms) == len(tb.SCENARIOS[0])
@@ -134,7 +135,7 @@ def test_run_scenarios_fills_spans_and_calls(fake_graph):
 
 def test_each_scenario_stays_within_its_declared_budget(fake_graph):
     for scenario in tb.SCENARIOS:
-        prefix, turn_ms = tb.run_scenarios(fake_graph, (scenario,), 1)
+        prefix, turn_ms, _ = tb.run_scenarios(fake_graph, (scenario,), 1)
         _, calls = tb.fetch_rows(prefix, turn_ms)
         assert len(calls) <= scenario.budget_calls, (
             f"{scenario.name}: 실제 {len(calls)}건 > 선언한 상한 {scenario.budget_calls}건 "
@@ -143,8 +144,8 @@ def test_each_scenario_stays_within_its_declared_budget(fake_graph):
 
 
 def test_runs_are_isolated_by_thread_prefix(fake_graph):
-    first, first_turns = tb.run_scenarios(fake_graph, tb.SCENARIOS[:1], 1)
-    second, second_turns = tb.run_scenarios(fake_graph, tb.SCENARIOS[:1], 1)
+    first, first_turns, _ = tb.run_scenarios(fake_graph, tb.SCENARIOS[:1], 1)
+    second, second_turns, _ = tb.run_scenarios(fake_graph, tb.SCENARIOS[:1], 1)
 
     _, first_calls = tb.fetch_rows(first, first_turns)
     _, second_calls = tb.fetch_rows(second, second_turns)
@@ -153,7 +154,7 @@ def test_runs_are_isolated_by_thread_prefix(fake_graph):
 
 
 def test_record_eval_run_writes_one_row(fake_graph):
-    prefix, turn_ms = tb.run_scenarios(fake_graph, tb.SCENARIOS[:1], 1)
+    prefix, turn_ms, _ = tb.run_scenarios(fake_graph, tb.SCENARIOS[:1], 1)
     nodes, calls = tb.fetch_rows(prefix, turn_ms)
     metrics = tb.compute_metrics(turn_ms, nodes, calls)
 
@@ -179,7 +180,7 @@ def test_prompt_fingerprint_changes_with_prompt(monkeypatch):
 
 
 def test_format_latency_table_includes_turn_and_nodes(fake_graph):
-    prefix, turn_ms = tb.run_scenarios(fake_graph, tb.SCENARIOS[:1], 1)
+    prefix, turn_ms, _ = tb.run_scenarios(fake_graph, tb.SCENARIOS[:1], 1)
     nodes, calls = tb.fetch_rows(prefix, turn_ms)
 
     table = tb.format_latency_table(tb.compute_metrics(turn_ms, nodes, calls))
@@ -191,7 +192,58 @@ def test_failing_turn_does_not_abort_the_run(fake_graph, monkeypatch, capsys):
     import app.services.rag_service as svc
 
     monkeypatch.setattr(svc, "converse", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("터짐")))
-    prefix, turn_ms = tb.run_scenarios(fake_graph, tb.SCENARIOS[:1], 1)
+    prefix, turn_ms, failed = tb.run_scenarios(fake_graph, tb.SCENARIOS[:1], 1)
 
-    assert len(turn_ms) == len(tb.SCENARIOS[0])  # 모든 턴을 시도했다
+    assert failed == len(tb.SCENARIOS[0])  # 모든 턴을 시도했다
+    assert turn_ms == {}  # 터진 턴의 시간은 지표에 들어가지 않는다
     assert "실패" in capsys.readouterr().err
+
+
+def test_failed_turn_is_excluded_from_latency_but_counted(monkeypatch, capsys):
+    """빨리 터진 턴이 '빠른 턴'으로 섞이면 p50이 끌려 내려간다.
+
+    모든 모델이 429를 던지면 턴은 왕복 없이 즉시 돌아온다 — 그 0ms가 지연 지표에 들어가면
+    기준선이 실제보다 빨라 보이고, metrics_json만 봐서는 실패가 있었는지도 알 수 없다.
+    """
+    import app.services.rag_service as svc
+
+    slow_turn = tb.Turn("느린 턴")
+    fast_failure = tb.Turn("즉시 429")
+    scenario = tb.Scenario(name="one_fails", turns=(slow_turn, fast_failure), budget_calls=2)
+
+    def _converse(graph, message, thread_id, selected=None, turn_id=None):
+        if message == fast_failure.message:
+            raise RuntimeError("429 Too Many Requests")  # 즉시 반환
+        time.sleep(0.05)  # 성공한 턴은 측정 가능한 시간을 쓴다
+
+    monkeypatch.setattr(svc, "converse", _converse)
+    _, turn_ms, failed = tb.run_scenarios(object(), (scenario,), 1)
+    metrics = tb.compute_metrics(turn_ms, [], [], failed_turns=failed)
+
+    assert failed == 1
+    assert len(turn_ms) == 1
+    assert metrics["total_turns"] == 2
+    assert metrics["failed_turns"] == 1
+    assert metrics["turn_ms"]["n"] == 1  # 실패 턴이 분모에 없다
+    assert metrics["turn_ms"]["p50"] >= 50  # 0ms 실패가 섞였다면 이 값이 내려갔을 것
+    assert "지표에서 제외" in capsys.readouterr().err
+
+
+def test_metrics_report_turn_counts_without_failures():
+    metrics = tb.compute_metrics({"a": 10, "b": 20}, [], [])
+    assert metrics["total_turns"] == 2 and metrics["failed_turns"] == 0
+
+
+def test_table_shows_failed_turn_counts():
+    metrics = tb.compute_metrics({"a": 10}, [], [], failed_turns=3)
+    table = tb.format_latency_table(metrics)
+
+    assert "턴 4개 중 성공 1개 · 실패 3개" in table
+    assert "지연 지표에서 제외" in table
+
+
+def test_table_omits_exclusion_note_when_nothing_failed():
+    table = tb.format_latency_table(tb.compute_metrics({"a": 10}, [], []))
+
+    assert "실패 0개" in table
+    assert "제외" not in table
