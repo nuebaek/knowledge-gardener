@@ -102,7 +102,8 @@ def verified_quote(evidence: Mapping[str, str] | None, scores: Mapping[str, int]
     for d in sorted(DIMS, key=lambda d: -scores.get(d, 0)):
         q = " ".join((evidence or {}).get(d, "").split()).strip("\"'“”")
         if q and q in flat:
-            return q if len(q) <= QUOTE_MAX else q[:QUOTE_MAX].rstrip() + "…"
+            # 낱말 중간에서 자르거나 조사로 끝나면 인용이 어색해진다(followup.clean_quote).
+            return followup.clean_quote(q, QUOTE_MAX)
     return None
 
 
@@ -170,12 +171,19 @@ def decide(
     weak = weak_dims(rule_version, eff, dims)
     if not passed:
         step = followup.next_step(ladder_step, skipped=skipped)
+        # 포기 신호("몰라")는 딴 얘기 되물음으로 덮지 않는다. judge는 아무 내용이 없는 답을
+        # on_topic=false로 보지만, 포기한 사람에게 "다시 설명해볼래?"는 같은 질문을 또 하는
+        # 것이다 — 포기는 사다리를 내려가서 자료를 보여주는 쪽으로 간다.
+        off_topic_ask = None if (on_topic or skipped) else OFF_TOPIC_ASK.format(topic=topic)
+        if off_topic_ask and step is not None:
+            # 딴 얘기 되물음은 사다리 칸을 쓰지 않는다 — 그 칸의 질문을 아직 한 적이 없다.
+            step = ladder_step
         if step is not None:
             return TurnResult(
                 verdict=verdict, passed=False, next_step=step,
                 next_dim=followup.pick_dim(weak or scope_dims(rule_version, dims), last_dim),
                 # 딴 얘기일 때만 질문이 여기서 정해진다(자료·LLM이 필요 없는 템플릿).
-                next_question=None if on_topic else OFF_TOPIC_ASK.format(topic=topic),
+                next_question=off_topic_ask,
                 weak=weak, next_required_dims=list(required_dims(dims)),
                 rule_version=rule_version)
     return TurnResult(verdict=verdict, passed=passed, weak=weak, assisted=assisted and passed,

@@ -73,22 +73,25 @@ def start(
 
 def finish(attempt_id: int, *, observation, result, model: str | None = None,
            prompt_hash: str | None = None, next_question: str | None = None,
-           question_source: str | None = None, excerpt_path: str | None = None) -> None:
+           question_source: str | None = None, excerpt_path: str | None = None,
+           reject_reason: str | None = None) -> None:
     """판정 결과를 같은 행에 채운다. `rubric_json`은 LLM 관찰 원본(+요구 차원)이라
     규칙을 바꿨을 때 LLM 재호출 없이 다시 판정할 수 있다.
 
     `question_source`는 다음 질문을 누가 썼는지(template · llm · llm_rejected). 검사기 탈락률이
     그대로 품질 지표가 된다 — 작은 로컬 모델로 바꿀 때 전후를 비교할 유일한 숫자다.
+    탈락했으면 `reject_reason`에 그 이유를 같이 남긴다(탈락률만으로는 고칠 데를 못 찾는다).
     """
     with catalog._connect() as conn:
         conn.execute(
             "UPDATE attempts SET rubric_json = ?, verdict = ?, passed = ?, weak_dims = ?,"
             " next_question = ?, question_source = ?, excerpt_path = ?,"
+            " question_reject_reason = ?,"
             " rule_version = ?, model = ?, prompt_hash = ? WHERE id = ?",
             (observation.model_dump_json(), result.outcome, int(result.passed),
              join_dims(result.weak),
              next_question if next_question is not None else result.next_question,
-             question_source, excerpt_path or None, result.rule_version,
+             question_source, excerpt_path or None, reject_reason or None, result.rule_version,
              model, prompt_hash, attempt_id),
         )
 

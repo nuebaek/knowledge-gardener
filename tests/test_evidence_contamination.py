@@ -107,7 +107,8 @@ def _seed_pre_005_note(base) -> None:
 
 
 # 005 뒤에 생긴 마이그레이션이 attempts에 더한 열. 버전을 되돌릴 때 같이 되돌려야 한다.
-POST_005_COLUMNS = ("ladder_step", "question_source", "excerpt_path", "meta_reply")
+POST_005_COLUMNS = ("ladder_step", "question_source", "excerpt_path", "meta_reply",
+                    "question_reject_reason")
 
 
 def _upgrade_to_005() -> None:

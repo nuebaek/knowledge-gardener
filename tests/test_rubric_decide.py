@@ -238,3 +238,20 @@ def test_every_recall_template_declares_known_dims():
         assert variants and all("{topic}" in v for v in variants), name
         assert rubric.recall_question("어떤 주제", name)[1] == dims
 
+
+
+def test_a_give_up_is_not_turned_into_the_off_topic_re_ask():
+    """포기한 사람에게 "다시 설명해볼래?"는 같은 질문을 또 하는 것이다 — 사다리를 내려간다."""
+    result = rubric.decide(2, {d: 0 for d in rubric.DIMS}, ["definition", "mechanism"], True,
+                           skipped=True, on_topic=False, ladder_step=2, topic="RoPE",
+                           next_topic="ALiBi")
+    assert result.next_question is None
+    assert result.next_step == 3
+    assert result.verdict == "skip"
+
+
+def test_the_off_topic_re_ask_does_not_use_up_a_ladder_rung():
+    result = rubric.decide(2, {d: 0 for d in rubric.DIMS}, ["definition", "mechanism"], False,
+                           on_topic=False, ladder_step=1, topic="RoPE", next_topic="ALiBi")
+    assert result.next_question == rubric.OFF_TOPIC_ASK.format(topic="RoPE")
+    assert result.next_step == 1          # 그 칸의 질문은 아직 하지 않았다

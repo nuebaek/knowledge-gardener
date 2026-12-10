@@ -15,10 +15,11 @@ from app.rag.nodes import make_study_node
 from app.schemas.rag import DimScore, RubricResult
 
 
-def _obs(depth=(0, 0, 0, 0), skipped=False, hedged=False, evidence=("", "", "", "")):
+def _obs(depth=(0, 0, 0, 0), skipped=False, hedged=False, evidence=("", "", "", ""),
+         on_topic=True):
     (d, m, a, c), (de, me, ae, ce) = depth, evidence
     return RubricResult(
-        skipped=skipped, hedged=hedged, on_topic=True,
+        skipped=skipped, hedged=hedged, on_topic=on_topic,
         definition=DimScore(evidence=de, score=d), mechanism=DimScore(evidence=me, score=m),
         application=DimScore(evidence=ae, score=a), connection=DimScore(evidence=ce, score=c),
     )
@@ -205,3 +206,86 @@ def test_a_meta_reply_that_also_carries_content_keeps_the_content():
     assert "softmax 해서 v에 곱하는" in d.state["current_explanation"]   # 쌓였다
     assert answer.startswith("아, 맞다")                      # 인정은 그대로 붙는다
     assert not d.repeated
+
+
+# 오너가 2026-12-10에 로컬에서 겪은 RoPE 대화. 판정 관찰값은 그 세션의 attempts 4~7행에
+# 저장된 rubric_json 그대로이고, 학습자 발화도 그 행의 wording에서 왔다. 자료에는 RoPE
+# 문서가 없어서 발췌는 없다.
+ROPE_TURNS = [
+    ("음 일단 트랜스포머에서 positional encoding을 해야해. 위치 정보가 있어야 문장의 의미를 알 수 있으니까.\n"
+     "그 위치 인코딩을 하는 방법 중에 하나로, 다른 절대 위치 상대 위치 인코딩도 있지만 이 rope는 "
+     "회전으로 해서 절대와 상대의 장점을 합친 방법론으로 알고 있어",
+     _obs(depth=(1, 2, 0, 1), hedged=True,
+          evidence=("위치 정보가 있어야 문장의 의미를 알 수 있으니까.",
+                    "회전으로 해서 절대와 상대의 장점을 합친 방법론으로", "",
+                    "다른 절대 위치 상대 위치 인코딩도 있지만"))),
+    ("그니까 그 의미를 차원으로 해서 인코딩 임베딩을 하잖아 queen, king, woman, man 매핑하는게 임베딩해서 이해를 하구\n"
+     "절대로 하면 길이는 비교적 더 짧게 할 수 있지만 관계적으로는 큰 장점이 없고 상대로 하면 "
+     "서로 관계를 알 수 있어서 좋은데 길이가 길어짐",
+     _obs(depth=(1, 1, 1, 1), hedged=True,
+          evidence=("그니까 그 의미를 차원으로 해서 인코딩 임베딩을 하잖아 queen, king, woman, man 매핑하는게 "
+                    "임베딩해서 이해를 하구",
+                    "그 위치 인코딩을 하는 방법 중에 하나로", "절대로 하면 길이는 비교적 더 짧게 할 수 있지만",
+                    "다른 절대 위치 상대 위치 인코딩도 있지만"))),
+    ("잘모르겠ㅇ", _obs(skipped=True, hedged=True, on_topic=False)),
+    ("위치 인코딩 방법 중 한 종류로, 차원을 회전시켜서 관계적인 위치를 상대적으로 더 잘 이해시키는 방법론",
+     _obs(depth=(2, 2, 1, 1),
+          evidence=("위치 인코딩 방법 중 한 종류로, 차원을 회전시켜서 관계적인 위치를 상대적으로 더 잘 "
+                    "이해시키는 방법론", "차원을 회전시켜서", "", ""))),
+]
+
+
+def test_the_rope_dialogue_the_owner_had_without_any_material():
+    """자료에 없는 주제에서 포기했을 때 — 되묻지 않고, 없다고 말하고, 🌱로 남긴다."""
+    d = Dialogue(["RoPE", "ALiBi"], [obs for _, obs in ROPE_TURNS], excerpt=("", ""))
+    said = [d.say(text) for text, _ in ROPE_TURNS]
+
+    assert not d.repeated
+    # 1칸 인용은 조사로 끝나지 않는다("방법론으로"라고 → "방법론"이라고)
+    assert '"회전으로 해서 절대와 상대의 장점을 합친 방법론"이라고' in said[0]
+    # 2칸 힌트는 읽을 수 없는 조각을 인용하지 않는다 — 인용을 빼고 좁힌 질문만 한다
+    assert "queen" not in said[1] and "…" not in said[1]
+    # 포기에 "딴 얘기 같아"로 되묻지 않는다. 자료에 없으니 없다고 말하고 넘어간다
+    assert "다른 얘기 같아" not in said[2]
+    assert followup.NO_MATERIAL_MESSAGE in said[2]
+    assert [s["topic"] for s in d.state["seedlings"]] == ["RoPE"]
+    # 자료를 보여준 적이 없으니 다음 주제의 통과는 "도움 받아 통과"가 아니다
+    assert "자료를 보고 정리했네" not in said[3]
+    assert [a["topic"] for a in d.state["answered"]] == ["ALiBi"]
+    assert [s["topic"] for s in d.state["seedlings"]] == ["RoPE"]
+
+
+def test_an_off_topic_answer_does_not_use_up_a_ladder_rung():
+    """딴 얘기에는 사다리를 내리지 않고 되묻는다 — 그 칸의 질문은 아직 하지 않았으니까."""
+    d = Dialogue(["RoPE", "ALiBi"],
+                 [_obs(depth=(1, 0, 0, 0), evidence=("위치인코딩의 종류", "", "", "")),
+                  _obs(depth=(0, 0, 0, 0), on_topic=False),
+                  _obs(depth=(0, 0, 0, 0), on_topic=False)],
+                 excerpt=("Query와 Key를 회전시켜 상대 위치를 담는다.", "week-06.md"))
+
+    d.say("RoPE는 위치인코딩의 종류야")
+    assert d.state["ladder_step"] == 1
+    a2 = d.say("어제 점심에 뭐 먹었는지 얘기하자면")
+    assert "다른 얘기 같아" in a2
+    assert d.state["ladder_step"] == 1        # 칸이 올라가지 않았다
+    a3 = d.say("아무튼 그 식당이 맛있었어")
+    assert a3 != a2                            # 같은 되물음을 두 번 하지 않는다
+    assert d.state["ladder_step"] == 2         # 두 번째부터는 사다리를 내려간다
+
+
+def test_a_pass_right_after_the_material_hint_counts_as_assisted():
+    """자료 발췌를 보여준 뒤의 통과는 2칸이어도 "도움 받아 통과"다 — 칸 번호가 기준이 아니다."""
+    d = Dialogue(["RoPE", "ALiBi"],
+                 [_obs(depth=(1, 0, 0, 0), evidence=("위치인코딩의 종류", "", "", "")),
+                  _obs(depth=(1, 0, 0, 0), evidence=("위치인코딩의 종류", "", "", "")),
+                  _obs(depth=(2, 2, 0, 0), evidence=("회전시켜 상대 위치를 담는다", "회전시켜", "", ""))],
+                 excerpt=("Query와 Key를 회전시켜 상대 위치를 담는다.", "week-06.md"))
+
+    d.say("RoPE는 위치인코딩의 종류야")
+    hinted = d.say("음 위치를 넣는 방법이라는 것 말고는 모르겠는데")
+    assert "자료에는" in hinted                                    # 2칸에서 자료를 보여줬다
+    passed = d.say("Query와 Key를 회전시켜 상대 위치를 담는다는 거야")
+
+    assert "자료를 보고 정리했네" in passed
+    assert [s["topic"] for s in d.state["seedlings"]] == ["RoPE"]   # 🌱도 같이 심긴다
+    assert [a["topic"] for a in d.state["answered"]] == ["RoPE"]

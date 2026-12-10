@@ -121,7 +121,8 @@ def _unjudged_turn(state: StudySessionState, topic: str, next_topic: str | None)
     """
     pending = [t for t in state["pending"] if t != topic]
     out = {"pending": pending, "current_explanation": "", "ladder_step": 0,
-           "asked_dim": None, "asked_questions": [], "empty_nudges": 0}
+           "asked_dim": None, "asked_questions": [], "empty_nudges": 0,
+           "shown_excerpt": False}
     if pending:
         question, dims = rubric.next_topic_question(next_topic)
         out["required_dims"] = list(dims)
@@ -137,11 +138,12 @@ def make_study_node(judge_llm, gen_llm, search_sources, search_excerpt=None):
     write_followup = make_followup_writer(gen_llm)
     find_excerpt = search_excerpt if search_excerpt is not None else (lambda topic: ("", ""))
 
-    def _ask(topic, step, dim, *, quote, learner_words, asked):
-        """사다리 한 칸의 질문. (문장, 누가 썼나, 발췌 출처).
+    def _ask(topic, step, dim, *, quote, learner_words, asked, on_reject=None):
+        """사다리 한 칸의 질문. (문장, 누가 썼나, 보여준 발췌의 출처).
 
         문장이 None이면 "3칸인데 자료에 해당 대목이 없다" — 지어내지 않고 넘어간다.
         힌트와 발췌는 학습자가 올린 자료에서만 나온다(모델 지식은 쓰지 않는다).
+        출처는 발췌를 **실제로 보여준** 칸에서만 돌려준다 — 2칸 힌트도 보여준 것이다.
         """
         excerpt, source = find_excerpt(topic) if step >= followup.HINT_STEP else ("", "")
         if step >= followup.ASSERT_STEP and not excerpt:
@@ -149,8 +151,9 @@ def make_study_node(judge_llm, gen_llm, search_sources, search_excerpt=None):
         text, written_by = followup.build_question(
             step, dim, quote=quote, excerpt=excerpt, source=source, topic=topic,
             learner_words=learner_words, asked=asked, write=write_followup,
+            on_reject=on_reject,
         )
-        return text, written_by, (source if step >= followup.ASSERT_STEP else "")
+        return text, written_by, (source if excerpt else "")
 
     def _move_on(state, topic, next_topic, wording, *, outcome, weak=None, lead=""):
         """이 주제를 닫고 다음으로. 넘어갈 때는 늘 한 줄 피드백이 먼저 붙는다."""
@@ -162,7 +165,7 @@ def make_study_node(judge_llm, gen_llm, search_sources, search_excerpt=None):
             "pending": new_state["pending"], "answered": new_state["answered"],
             "seedlings": new_state["seedlings"], "current_explanation": "",
             "required_dims": list(next_dims), "ladder_step": 0, "asked_dim": None,
-            "asked_questions": [], "empty_nudges": 0,
+            "asked_questions": [], "empty_nudges": 0, "shown_excerpt": False,
         }
         if not is_complete(new_state):
             out["messages"] = [AIMessage(" ".join(filter(None, (lead, next_q))))]
@@ -182,6 +185,7 @@ def make_study_node(judge_llm, gen_llm, search_sources, search_excerpt=None):
         asked = list(state.get("asked_questions") or [])
         last_dim = state.get("asked_dim")
         asked_dims = state.get("required_dims") or []  # 이번 질문이 실제로 요구한 차원
+        shown_excerpt = bool(state.get("shown_excerpt"))  # 이 주제에서 자료를 보여준 적이 있나
         reaction = followup.classify_reply(last_user_msg)
 
         # 내용이 0인 답("ㅇㅇ"). 판정도 기록도 하지 않는다 — 답이 아니라서 지표를 오염시키고,
@@ -210,7 +214,8 @@ def make_study_node(judge_llm, gen_llm, search_sources, search_excerpt=None):
                                 lead=f"{followup.feedback_line('', asked_dims)} "
                                      f"{followup.NO_MATERIAL_MESSAGE}")
             return {"ladder_step": next_q_step, "asked_dim": dim, "empty_nudges": 0,
-                    "asked_questions": asked + [text], "messages": [AIMessage(text)]}
+                    "asked_questions": asked + [text], "messages": [AIMessage(text)],
+                    "shown_excerpt": shown_excerpt or bool(excerpt_path)}
 
         # "방금 설명했잖아" — 새 설명이 아니다. 누적된 답을 다시 판정하고, 그 말을 기록에
         # 섞지 않는다. 사용자에게는 먼저 인정하고 나서 **다른** 질문으로 넘어간다.
@@ -257,7 +262,9 @@ def make_study_node(judge_llm, gen_llm, search_sources, search_excerpt=None):
                         rule_version=rubric.DEFAULT_RULE_VERSION,
                         skipped=reaction == "give_up",  # judge가 놓쳐도 코드가 잡는다
                         last_dim=last_dim,
-                        assisted=step >= followup.ASSERT_STEP)
+                        # 자료를 보여준 적이 있어야 "도움 받아 통과"다. 칸 번호로 정하면
+                        # 자료가 없어 보여주지 못한 통과까지 🌱이 되고 복습이 쌓인다.
+                        assisted=shown_excerpt)
         quote = rubric.verified_quote(observation.evidence(), observation.scores(), full_explanation)
         logger.debug(
             "study turn topic=%r step=%d reaction=%r -> verdict=%s passed=%s next_step=%s weak=%s",
@@ -267,16 +274,27 @@ def make_study_node(judge_llm, gen_llm, search_sources, search_excerpt=None):
 
         if result.stay_on_topic:
             dim = result.next_dim or followup.pick_dim(result.weak or asked_dims, last_dim)
-            if result.next_question:            # 딴 얘기를 했을 때의 되물음(템플릿)
-                text, written_by, excerpt_path = result.next_question, "template", ""
+            reject_reasons: list[str] = []
+            reask = result.next_question   # 딴 얘기를 했을 때의 되물음(템플릿)
+            if reask and reask in asked:
+                # 두 번째 딴 얘기 — 같은 되물음을 또 하지 않고 사다리를 내려간다.
+                reask, rung = None, followup.next_step(step)
+            else:
+                rung = result.next_step
+            if reask:
+                text, written_by, excerpt_path = reask, "template", ""
+            elif rung is None:
+                text, written_by, excerpt_path = None, "template", ""
             else:
                 text, written_by, excerpt_path = _ask(
-                    current_topic, result.next_step, dim, quote=quote or "",
-                    learner_words=full_explanation, asked=asked)
+                    current_topic, rung, dim, quote=quote or "",
+                    learner_words=full_explanation, asked=asked,
+                    on_reject=reject_reasons.append)
             if text is None:
                 # 3칸인데 자료에 해당 대목이 없다 — 지어내지 않고 없다고 말하고 🌱로 넘긴다.
                 attempts.finish(attempt_id, observation=observation, result=result,
-                                next_question=None, question_source="none")
+                                next_question=None, question_source="none",
+                                reject_reason="; ".join(reject_reasons) or None)
                 return _move_on(state, current_topic, next_topic, full_explanation,
                                 outcome="partial", weak=result.weak,
                                 lead=f"{followup.feedback_line(quote or '', result.weak)} "
@@ -285,10 +303,12 @@ def make_study_node(judge_llm, gen_llm, search_sources, search_excerpt=None):
                 text = followup.acknowledge(quote or "") + text
             attempts.finish(attempt_id, observation=observation, result=result,
                             next_question=text, question_source=written_by,
-                            excerpt_path=excerpt_path)
-            return {"current_explanation": full_explanation, "ladder_step": result.next_step,
+                            excerpt_path=excerpt_path,
+                            reject_reason="; ".join(reject_reasons) or None)
+            return {"current_explanation": full_explanation, "ladder_step": rung,
                     "asked_dim": dim, "asked_questions": asked + [text], "empty_nudges": 0,
                     "required_dims": result.next_required_dims,
+                    "shown_excerpt": shown_excerpt or bool(excerpt_path),
                     "messages": [AIMessage(text)]}
 
         # 넘어간다 — 맞은 것(인용)과 빠진 것을 한 줄로 말하고 다음 주제 질문을 같은 메시지에.
@@ -360,6 +380,7 @@ def make_study_node(judge_llm, gen_llm, search_sources, search_excerpt=None):
             "awaiting_topic_confirm": False,
             "selected_topics": None,
             "ladder_step": 0, "asked_dim": None, "asked_questions": [], "empty_nudges": 0,
+            "shown_excerpt": False,
             "messages": [AIMessage(question)],
         }
 
@@ -385,6 +406,7 @@ def make_study_node(judge_llm, gen_llm, search_sources, search_excerpt=None):
             "umbrella": state.get("umbrella") or topics.umbrella,
             "awaiting_finalize": False,
             "ladder_step": 0, "asked_dim": None, "asked_questions": [], "empty_nudges": 0,
+            "shown_excerpt": False,
             "messages": [AIMessage(question)],
         }
 

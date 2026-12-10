@@ -210,3 +210,54 @@ def test_a_template_question_gets_the_same_repeat_check_as_a_written_one():
                                         write=lambda **_: first, **kw)
     assert written_by == "llm_rejected"
     assert not f.is_repeat(text, [first])
+
+
+def test_a_quote_is_cut_at_a_word_boundary_and_not_left_on_a_particle():
+    """글자 수로 자르면 "queen, ki…"가 된다 — 사용자에게 돌려줄 인용은 낱말에서 끊는다."""
+    ramble = "그니까 그 의미를 차원으로 해서 인코딩 임베딩을 하잖아 queen, king, woman, man 매핑하는게"
+    cut = f.clean_quote(ramble, 40)
+    assert cut.endswith("…") and "ki…" not in cut
+    last = cut[:-1].split()[-1]
+    assert last in [w.strip(",.") for w in ramble.split()]   # 마지막 낱말이 온전하다
+    assert f.clean_quote("회전으로 해서 절대와 상대의 장점을 합친 방법론으로", 40).endswith("방법론")
+    assert f.clean_quote("최댓값만", 40) == "최댓값만"       # 뜻을 더하는 보조사는 남긴다
+
+
+def test_an_unreadable_learner_quote_is_dropped_from_the_hint():
+    """읽을 수 없는 조각은 인용하지 않고 좁힌 질문만 한다."""
+    ramble = "그니까 그 의미를 차원으로 해서 인코딩 임베딩을 하잖아 queen, king, woman, man 매핑하는게"
+    assert f.hint_quote(f.clean_quote(ramble, 40)) == ""
+    assert f.hint_lead("", f.clean_quote(ramble, 40)) == ""
+    assert f.hint_quote("차원을 회전시켜서") == "차원을 회전시켜서"
+    assert f.hint_quote("그니까 그 의미를") == ""              # 말버릇으로 시작하는 조각
+
+
+def test_a_rejected_question_reports_why(caplog):
+    """탈락 이유를 버리면 "전부 탈락"의 원인을 모델을 다시 돌려 재현해야 한다."""
+    reasons = []
+    with caplog.at_level("INFO", logger="app.domain.followup"):
+        text, written_by = f.build_question(
+            f.PROBE_STEP, "mechanism", quote="관계성을 계산", topic="셀프 어텐션",
+            learner_words="토큰 간 관계성을 계산한다",
+            write=lambda **_: "쿼터니언으로 어떻게 돌리는 거야?", on_reject=reasons.append)
+    assert written_by == "llm_rejected"
+    assert reasons == ["새 용어 노출: 쿼터니언으로"]
+    assert "step=1" in caplog.text and "dim=mechanism" in caplog.text
+
+    timed_out = []
+    f.build_question(f.PROBE_STEP, "mechanism", topic="셀프 어텐션", learner_words="관계성",
+                     write=lambda **_: (_ for _ in ()).throw(TimeoutError("2.0초 안에 응답이 없다")),
+                     on_reject=timed_out.append)
+    assert timed_out == ["TimeoutError: 2.0초 안에 응답이 없다"]
+
+
+def test_ordinary_korean_words_are_not_treated_as_a_leaked_answer():
+    """오너 대화에서 LLM 문장이 전부 탈락한 이유 — 평범한 말까지 "새 용어"로 봤다."""
+    allowed = "RoPE는 회전으로 절대와 상대의 장점을 합친 방법론이야"
+    for fine in ("유지하는 건 어떻게 돼?", "그 말에 대해 모두 말해볼래?",
+                 "원리가 정확히 어떻게 작용하는 거야?", "무엇이 그걸 합친 것인가?",
+                 "왜 회전 시키면 장점을 잡을 수 있어?"):
+        assert f.validate_question(fine, allowed_text=allowed, asked=()) is None, fine
+    # 답을 통째로 흘리는 쪽(라틴 문자·긴 합성어)은 그대로 막는다
+    assert f.validate_question("quaternion으로 돌리는 거야?", allowed_text=allowed, asked=())
+    assert f.validate_question("임베딩 행렬을 어떻게 만드는 거야?", allowed_text=allowed, asked=())

@@ -37,10 +37,13 @@
   - Paul 1990; Paul & Elder — 소크라테스 질문 분류(차원별 질문 틀)
   - Maurya et al. 2025 — AI 튜터 응답 평가 통합 분류(검사기 항목)
 """
+import logging
 import re
 from collections.abc import Iterable
 
 from app.schemas.rag import DIMS
+
+logger = logging.getLogger(__name__)
 
 PROBE_STEP = 1      # pump/probe
 HINT_STEP = 2       # hint + 좁힌 질문
@@ -138,6 +141,10 @@ SCAFFOLD_TEXT = " ".join((
     "라서 따라 따르면 어서 면서 지만 거든 근데 그런데 하자 보니 뿐 만약 혹시 그냥 바로",
     "뭐가 뭐를 뭐야 뭔지 뭘로 어째 왜냐 그래서 그러면 아니면 혹은 또는 그리고 그러니",
     "쪽이 쪽을 쪽은 둘을 둘이 둘 사이 셋을 결과 결과로 값 값이 값을 이름 종류 차례 순서",
+    # 어느 주제에서도 답이 될 수 없는 일반 명사·동사. 이게 없으면 "원리가 어떻게 돼?"
+    # 같은 평범한 질문이 "새 용어 노출"로 떨어진다(실측: 오너 대화의 탈락 사유 중 하나).
+    "원리 목적 역할 기능 특징 조건 기준 영향 효과 장점 단점 필요 중요 핵심",
+    "이용 이용하는 사용 사용하는 적용 동작 작용 포함 구체 구체적 자세 대신 때문 덕분",
 ))
 
 def has_final_consonant(word: str) -> bool:
@@ -189,6 +196,27 @@ def word_prefixes(text: str) -> set[str]:
     return {w[:2] for w in _TOKEN.findall((text or "").lower()) if len(w) >= 2}
 
 
+# 용언 활용형의 꼬리. 이걸로 끝나는 말은 아무리 길어도 개념 이름이 아니다 — "유지하는",
+# "작동하는지"처럼 질문을 만드는 말이다.
+VERBAL_TAIL = ("하는", "하는지", "한다", "하고", "하면", "하게", "하지", "해서", "해도", "해야",
+               "했어", "했는지", "되는", "되는지", "된다", "되고", "되면", "되게", "됐어",
+               "시키는", "시킨다", "지는", "주는", "있는", "없는", "같은", "라는", "이라는",
+               "라고", "이라고", "가는", "오는", "보는", "쓰는", "나는", "드는", "두는",
+               "인가", "인지", "일까", "할까", "될까", "시키면", "시켜", "시키고")
+TERM_MIN_LEN = 3   # 개념 이름으로 볼 최소 길이. 두 글자는 "대해·모두"처럼 평범한 말이 너무 많다
+
+
+def _is_concept_term(token: str) -> bool:
+    """이 토큰이 '답이 될 수 있는 개념 이름'처럼 생겼나.
+
+    실측(오너의 RoPE 대화 + 같은 입력 재현 6회): 학습자가 쓰지 않은 말이라는 이유로
+    "대해·모두·말에·유지하는·이용하는"까지 떨어져 LLM 문장이 전부 탈락했다. 평범한 한국어
+    낱말은 끝이 없어서 목록으로는 못 막는다 — 모양으로 가른다. 대신 두 글자 전문용어
+    (조어·약어)는 통과할 수 있다. 답을 통째로 흘리는 쪽은 라틴 문자와 긴 합성어다.
+    """
+    return len(token) >= TERM_MIN_LEN and not token.endswith(VERBAL_TAIL)
+
+
 def _reveals_new_term(text: str, allowed: str) -> str | None:
     """학습자도 자료도 쓰지 않은 용어를 돌려준다(없으면 None) — 그게 '답 노출'이다."""
     allowed_all = f"{allowed} {SCAFFOLD_TEXT}"
@@ -197,13 +225,14 @@ def _reveals_new_term(text: str, allowed: str) -> str | None:
     for token in _TOKEN.findall(text or ""):
         if len(token) < 2:
             continue
-        if token[0].isascii():
+        if token[0].isascii():   # quaternion·softmax — 답을 통째로 흘리는 쪽
             if token.lower() in lower:
                 continue
             return token
         if token[:2] in prefixes:   # 조사·어미는 떨어져 나가도 앞 두 글자는 남는다
             continue
-        return token
+        if _is_concept_term(token):
+            return token
     return None
 
 
@@ -244,13 +273,31 @@ def pick_dim(weak: Iterable[str], last_dim: str | None = None) -> str:
     return candidates[0]
 
 
+# 이 말로 시작하는 조각은 인용해도 뜻이 없다 — 말버릇이지 설명이 아니다.
+FILLER_LEAD = frozenset("그니까 그러니까 그러니 그래서 그런데 근데 음 어 아 저 그 뭐 뭐랄까 "
+                        "암튼 아무튼 일단 약간 좀".split())
+
+
+def hint_quote(quote: str = "") -> str:
+    """학습자 말 중 힌트로 쓸 만한 조각. 쓸 게 없으면 빈 문자열 — 인용 없이 좁힌 질문만 한다.
+
+    judge가 짚은 근거는 설명 한 뭉치일 때가 많다. 그걸 잘라 붙이면 "그니까 그 의미를
+    차원으로 해서 인코딩 임베딩을 하잖아 queen, ki…"처럼 읽을 수 없는 인용이 된다.
+    """
+    head = clean_quote(quote or "", HINT_MAX)
+    if not head or head.endswith("…"):     # 잘라야 할 만큼 길면 인용하지 않는다
+        return ""
+    return "" if head.split()[0] in FILLER_LEAD else head
+
+
 def hint_lead(excerpt: str = "", quote: str = "") -> str:
     """2칸의 힌트. 자료 발췌가 있으면 그것, 없으면 학습자 자신의 말. 모델 지식은 쓰지 않는다."""
     if excerpt:
         head = _head(excerpt)
         return f'자료에는 "{head}"{particle(head, "이라고", "라고")} 적혀 있어. '
-    if quote:
-        return f'네가 "{quote}"{particle(quote, "이라고", "라고")} 한 데서 이어가 보자. '
+    head = hint_quote(quote)
+    if head:
+        return f'네가 "{head}"{particle(head, "이라고", "라고")} 한 데서 이어가 보자. '
     return ""
 
 
@@ -262,9 +309,35 @@ def _head(excerpt: str) -> str:
     return (cut[:cut.rfind(" ")] if " " in cut else cut).rstrip() + "…"
 
 
+# 인용 꼬리에서 떼는 조사·어미. 긴 것부터 본다("으로"를 "로"보다 먼저).
+# 뗀 뒤 두 글자가 남지 않으면 떼지 않는다 — "경로"의 "로"까지 떼면 말이 아니게 된다.
+# 뜻을 더하는 보조사(도·만·와·과·까지)는 남긴다 — "최댓값만"에서 "만"을 떼면 뜻이 바뀐다.
+QUOTE_TAIL = ("이라고", "라고", "으로서", "이라는", "라는", "으로", "에서", "에게", "처럼",
+              "로", "을", "를", "은", "는", "이", "가", "의", "에")
+
+
+def clean_quote(text: str, limit: int) -> str:
+    """학습자 말 인용을 사람이 읽을 수 있게 다듬는다 — 낱말 중간 절단과 꼬리 조사를 없앤다.
+
+    judge가 짚은 근거는 문장 한 조각이라 길고, 글자 수로 자르면 "queen, ki…"처럼
+    낱말 중간에서 끊긴다. 끝이 조사로 끝나면("방법론으로"라고) 어색하게 읽힌다.
+    """
+    quote = " ".join((text or "").split())
+    truncated = len(quote) > limit
+    if truncated:
+        cut = quote[:limit]
+        quote = (cut[:cut.rfind(" ")] if " " in cut else cut)
+    quote = quote.rstrip(" ,.·…")
+    for tail in QUOTE_TAIL:
+        if quote.endswith(tail) and len(quote) - len(tail) >= 2:
+            quote = quote[:-len(tail)]
+            break
+    return f"{quote}…" if truncated else quote
+
+
 def hint_source_text(excerpt: str = "", quote: str = "") -> str:
     """2칸에서 새 용어로 쓰는 게 허용되는 출처 — 힌트에 실제로 들어간 말뿐."""
-    return _head(excerpt) if excerpt else (quote or "")
+    return _head(excerpt) if excerpt else hint_quote(quote)
 
 
 def assertion_question(excerpt: str, source: str) -> str:
@@ -319,7 +392,7 @@ def fallback_question(step: int, dim: str, *, asked: Iterable[str] = (), **kw) -
 
 def build_question(step: int, dim: str, *, quote: str = "", excerpt: str = "", source: str = "",
                    learner_words: str = "", topic: str = "", asked: Iterable[str] = (),
-                   write=None) -> tuple[str, str]:
+                   write=None, on_reject=None) -> tuple[str, str]:
     """(질문 문장, 누가 썼나). 누가 썼나 = template · llm · llm_rejected(검사 탈락 → 템플릿).
 
     3칸은 템플릿만 쓴다 — 자료 문장을 그대로 보여주는 자리라 LLM이 손댈 게 없다.
@@ -337,11 +410,20 @@ def build_question(step: int, dim: str, *, quote: str = "", excerpt: str = "", s
     try:
         candidate = write(step=step, dim=dim, quote=quote, hint=allowed_extra,
                           topic=topic, learner_words=learner_words, asked=list(asked or ()))
-    except Exception:
-        return fallback, "llm_rejected"
-    if validate_question(candidate, allowed_text=allowed, asked=asked) is None:
+    except Exception as exc:
+        return fallback, _rejected(f"{type(exc).__name__}: {exc}", step, dim, on_reject)
+    reason = validate_question(candidate, allowed_text=allowed, asked=asked)
+    if reason is None:
         return " ".join(candidate.split()), "llm"
-    return fallback, "llm_rejected"
+    return fallback, _rejected(reason, step, dim, on_reject)
+
+
+def _rejected(reason: str, step: int, dim: str, on_reject=None) -> str:
+    """왜 템플릿으로 떨어졌는지 남긴다 — 이유를 버리면 "전부 탈락"의 원인을 다시 재현해야 한다."""
+    logger.info("꼬리질문 LLM 문장 탈락 step=%d dim=%s 이유=%s", step, dim, reason)
+    if on_reject is not None:
+        on_reject(reason)
+    return "llm_rejected"
 
 
 def feedback_line(quote: str = "", weak: Iterable[str] = (), *, assisted: bool = False) -> str:
