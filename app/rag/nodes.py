@@ -191,7 +191,12 @@ def make_study_node(judge_llm, gen_llm, search_sources, search_excerpt=None):
                 return {"empty_nudges": nudges + 1,
                         "messages": [AIMessage(followup.empty_nudge(dim))]}
             # 더 보채지 않고 한 칸 내려간다(제자리에서 같은 질문을 반복하지 않는다).
-            next_q_step = followup.next_step(step) or followup.ASSERT_STEP
+            next_q_step = followup.next_step(step)
+            if next_q_step is None:   # 마지막 칸에서도 내용이 없다 — 🌱로 넘긴다
+                return _move_on(state, current_topic, next_topic,
+                                prior_explanation or last_user_msg, outcome="partial",
+                                weak=asked_dims,
+                                lead=followup.feedback_line("", asked_dims))
             dim = followup.pick_dim(asked_dims, last_dim)
             text, written_by, excerpt_path = _ask(
                 current_topic, next_q_step, dim, quote="",

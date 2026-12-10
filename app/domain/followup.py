@@ -278,9 +278,14 @@ def build_question(step: int, dim: str, *, quote: str = "", excerpt: str = "", s
 
 def feedback_line(quote: str = "", weak: Iterable[str] = (), *, assisted: bool = False) -> str:
     """넘어갈 때의 한 줄 — 맞은 것은 학습자 말 그대로 인용하고, 빠진 것은 반드시 말한다."""
-    head = "좋아, 자료를 보고 정리했네" if assisted else "좋아"
-    parts = [f'{head} — "{quote}"까지는 정확해.' if quote else f"{head}."]
     missing = [DIM_MISSING[d] for d in DIMS if d in set(weak or ())]
+    if assisted:
+        head = "좋아, 자료를 보고 정리했네"
+    elif quote or not missing:
+        head = "좋아"
+    else:
+        head = "일단 여기까지 하자"   # 인용할 것도 없는데 "좋아"라고 하면 빈말이 된다
+    parts = [f'{head} — "{quote}"까지는 정확해.' if quote else f"{head}."]
     if missing:
         parts.append(f"{', '.join(missing)}는 아직 안 나왔어.")
     elif not assisted:

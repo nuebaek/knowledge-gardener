@@ -164,3 +164,10 @@ def test_a_clean_pass_says_so_without_inventing_a_gap():
 def test_passing_after_seeing_the_excerpt_is_marked_as_helped():
     line = f.feedback_line("내적할 때 거리만 남는다", [], assisted=True)
     assert "자료를 보고" in line and "복습 때 다시" in line
+
+
+def test_a_closing_line_without_a_quote_does_not_say_good_for_nothing():
+    """인용할 것도 없는데 "좋아"로 시작하면 빈말이 된다."""
+    line = f.feedback_line("", ["definition", "mechanism"])
+    assert line.startswith("일단 여기까지 하자")
+    assert "그게 정확히 뭔지" in line and "왜 그렇게 되는지" in line
