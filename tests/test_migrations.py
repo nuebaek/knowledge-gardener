@@ -37,7 +37,7 @@ EXPECTED_TABLES = {
     "llm_calls", "node_spans", "eval_runs",
 }
 
-LATEST_VERSION = 3
+LATEST_VERSION = 5
 
 
 def _tables(conn) -> set[str]:
@@ -121,6 +121,16 @@ def test_같은_thread_turn_중복_거부(catalog_db):
             conn.execute(sql)
 
 
+def test_attempts_topic_label_열이_있다(catalog_db):
+    """004 — 재판정이 judge 프롬프트에 넣을 주제 문자열. topics 정규화 전까지의 유일한 기록."""
+    with catalog._connect() as conn:
+        conn.execute(
+            "INSERT INTO attempts (user_id, thread_id, turn_id, rule_version, created_at,"
+            " topic_label) VALUES (1, 't3', 'turn1', 2, 'T', 'LoRA')"
+        )
+        assert conn.execute("SELECT topic_label FROM attempts").fetchone()[0] == "LoRA"
+
+
 def test_attempts_accuracy_기본값_pending(catalog_db):
     with catalog._connect() as conn:
         conn.execute(
@@ -128,6 +138,36 @@ def test_attempts_accuracy_기본값_pending(catalog_db):
             " VALUES (1, 't2', 'turn1', 2, 'T')"
         )
         assert conn.execute("SELECT accuracy FROM attempts").fetchone()[0] == "pending"
+
+
+def test_005는_이미_등록된_학습_기록을_걷어낸다(catalog_db):
+    """005 이전에 돌던 서버가 등록해 둔 데일리노트 행 — 색인 · 전문검색 · 태그에서 함께 빠진다."""
+    conn = sqlite3.connect(catalog.DB_PATH)
+    conn.executescript(PRE_MIGRATION_SCHEMA)
+    conn.executemany(
+        "INSERT INTO documents (source_path, title, source_type, doc_type, content_hash,"
+        " char_count, created_at, updated_at) VALUES (?, ?, 'writer', ?, 'h', 1, 'T', 'T')",
+        [("data/writer/dailynote/2026-12-09-a.md", "A", "dailynote"),
+         ("data/writer/weeklynote/2026-12-07.md", "W", "weeklynote"),
+         ("data/processed/cs231n.md", "C", "processed")],
+    )
+    conn.executemany(
+        "INSERT INTO documents_fts (source_path, title, body) VALUES (?, ?, '틀린 설명')",
+        [("data/writer/dailynote/2026-12-09-a.md", "A"), ("data/processed/cs231n.md", "C")],
+    )
+    conn.execute("INSERT INTO tags (name) VALUES ('딥러닝')")
+    conn.execute(
+        "INSERT INTO document_tags (source_path, tag_id) VALUES"
+        " ('data/writer/dailynote/2026-12-09-a.md', 1)"
+    )
+    conn.commit()
+    conn.close()
+
+    with catalog._connect() as conn:
+        assert [r["doc_type"] for r in conn.execute("SELECT doc_type FROM documents")] == ["processed"]
+        assert [r["source_path"] for r in conn.execute("SELECT source_path FROM documents_fts")] \
+            == ["data/processed/cs231n.md"]
+        assert conn.execute("SELECT COUNT(*) FROM document_tags").fetchone()[0] == 0
 
 
 def test_concept_edges_방향_없음(catalog_db):

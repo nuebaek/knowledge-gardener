@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 
 from langchain_core.messages import AIMessage, HumanMessage
 
+from app.domain.rubric import recall_question
 from app.rag.study_session import new_session, apply_verdict, is_complete
 
 
@@ -280,18 +281,17 @@ def test_confirm_finalize_ignores_already_covered_topics(tmp_path, monkeypatch):
     assert "pending" not in out
 
 
-def test_confirm_finalize_continues_session_on_new_topic(tmp_path, monkeypatch):
+def test_confirm_finalize_continues_session_on_new_topic(tmp_path):
     """"더 이야기하고 싶은 게 있으면" 경로: 새 주제를 말하면 저장 대신 세션을 이어간다."""
-    monkeypatch.setattr("app.rag.nodes.generate_recall_question",
-                        lambda llm, topic, conversation: f"{topic} 네 말로 설명해볼래?")
-
     node = _confirm_finalize_node_with(
         TopicList(topics=["residual connection"], umbrella="Transformer"), None)
     out = node(_finished_session_state("아 맞다 residual connection도 배웠어"))
 
+    question, dims = recall_question("residual connection")
     assert out["pending"] == ["residual connection"]
     assert out["awaiting_finalize"] is False
-    assert out["messages"][0].content == "residual connection 네 말로 설명해볼래?"
+    assert out["messages"][0].content == question  # LLM이 아니라 템플릿이 쓴 문장
+    assert out["required_dims"] == list(dims)
     assert "saved_documents" not in out
 
 

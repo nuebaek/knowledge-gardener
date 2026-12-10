@@ -1,5 +1,5 @@
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import yaml
@@ -59,6 +59,47 @@ def _resolve(doc_id: str) -> Path:
     return path
 
 
+# 학습 기록(데일리노트·위클리노트)은 documents에 없다 — 근거 오염을 저장 위치로 막기
+# 때문이다(catalog.LEARNING_RECORD_DOC_TYPES). 파일은 디스크에 그대로 있으므로 목록 ·
+# 읽기는 여기서 디스크를 직접 본다. 색인 · 전문검색은 documents만 보므로 그쪽엔 안 샌다.
+def _note_dir(doc_type: str) -> Path:
+    return WRITER_DIR / doc_type
+
+
+def _learning_record_type(path: Path) -> str | None:
+    kind = path.parent.name
+    return kind if kind in catalog.LEARNING_RECORD_DOC_TYPES else None
+
+
+def _file_created_at(path: Path) -> str:
+    """documents.created_at 자리에 쓸 값. 노트는 하루 한 파일이라 mtime으로 충분하다."""
+    return datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat()
+
+
+def _note_summary(path: Path, doc_type: str) -> DocumentSummary:
+    raw = path.read_text(encoding="utf-8")
+    return DocumentSummary(
+        id=path.resolve().relative_to(PROJECT_ROOT.resolve()).as_posix(),
+        title=catalog._writer_title(path, doc_type),
+        excerpt=_excerpt(catalog.strip_frontmatter(raw)),
+        char_count=len(raw),
+        created_at=_file_created_at(path),
+        doc_type=doc_type,
+        tags=[],  # 태그는 documents 기반이라 학습 기록엔 안 붙는다
+        frontmatter=_parse_frontmatter(raw),
+    )
+
+
+def _note_summaries(doc_type: str | None) -> list[DocumentSummary]:
+    kinds = [doc_type] if doc_type else sorted(catalog.LEARNING_RECORD_DOC_TYPES)
+    return [
+        _note_summary(path, kind)
+        for kind in kinds
+        if kind in catalog.LEARNING_RECORD_DOC_TYPES
+        for path in sorted(_note_dir(kind).glob("*.md"))
+    ]
+
+
 def _to_summary(row) -> DocumentSummary | None:
     path = PROJECT_ROOT / row["source_path"]
     if not path.exists():
@@ -82,16 +123,32 @@ def get_corpus() -> CorpusResponse:
 
 
 def list_documents(doc_type: str | None = None, tag: str | None = None) -> list[DocumentSummary]:
-    summaries = (_to_summary(row) for row in catalog.list_documents(
-        catalog.DEFAULT_USER_ID, doc_type=doc_type, tag=tag))
-    return [s for s in summaries if s is not None]
+    summaries = [s for s in (_to_summary(row) for row in catalog.list_documents(
+        catalog.DEFAULT_USER_ID, doc_type=doc_type, tag=tag)) if s is not None]
+    if tag is None:  # 태그 필터가 걸리면 학습 기록은 애초에 후보가 아니다
+        summaries += _note_summaries(doc_type)
+    return sorted(summaries, key=lambda s: s.created_at, reverse=True)
 
 
 def get_document(doc_id: str) -> DocumentDetail:
+    path = _resolve(doc_id)  # 경로 탈출 검사는 그대로 — 허용된 두 트리 밖은 못 읽는다
     row = catalog.get_document(catalog.DEFAULT_USER_ID, doc_id)
     if row is None:
-        raise HTTPException(status_code=404, detail="문서를 찾을 수 없습니다.")
-    raw = _resolve(doc_id).read_text(encoding="utf-8")
+        doc_type = _learning_record_type(path)
+        if doc_type is None:
+            raise HTTPException(status_code=404, detail="문서를 찾을 수 없습니다.")
+        raw = path.read_text(encoding="utf-8")
+        return DocumentDetail(
+            id=doc_id,
+            title=catalog._writer_title(path, doc_type),
+            content=catalog.strip_frontmatter(raw),
+            char_count=len(raw),
+            created_at=_file_created_at(path),
+            doc_type=doc_type,
+            tags=[],
+            frontmatter=_parse_frontmatter(raw),
+        )
+    raw = path.read_text(encoding="utf-8")
     return DocumentDetail(
         id=doc_id,
         title=row["title"],
@@ -104,15 +161,23 @@ def get_document(doc_id: str) -> DocumentDetail:
     )
 
 
+def _require_taggable(doc_id: str) -> None:
+    """태그는 documents에 달린다 — 학습 기록은 거기 없으므로 붙일 수 없다.
+    404("없는 문서")로 답하면 노트가 사라진 것처럼 보이니 이유를 그대로 말한다."""
+    if catalog.get_document(catalog.DEFAULT_USER_ID, doc_id) is not None:
+        return
+    if _learning_record_type(Path(PROJECT_ROOT / doc_id)) is not None:
+        raise HTTPException(status_code=400, detail="학습 기록에는 태그를 붙일 수 없습니다.")
+    raise HTTPException(status_code=404, detail="문서를 찾을 수 없습니다.")
+
+
 def add_tag(doc_id: str, name: str) -> list[str]:
-    if catalog.get_document(catalog.DEFAULT_USER_ID, doc_id) is None:
-        raise HTTPException(status_code=404, detail="문서를 찾을 수 없습니다.")
+    _require_taggable(doc_id)
     return catalog.add_tag(doc_id, name.strip())
 
 
 def remove_tag(doc_id: str, name: str) -> list[str]:
-    if catalog.get_document(catalog.DEFAULT_USER_ID, doc_id) is None:
-        raise HTTPException(status_code=404, detail="문서를 찾을 수 없습니다.")
+    _require_taggable(doc_id)
     return catalog.remove_tag(doc_id, name)
 
 

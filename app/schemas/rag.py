@@ -64,6 +64,9 @@ class TurnResult(BaseModel):
     verdict: Literal["explained", "partial", "skip"]
     stay_on_topic: bool = False
     next_question: str | None = None
+    # next_question이 요구하는 차원 — 다음 턴의 판정이 이 값을 쓴다. 질문을 만든 템플릿이
+    # 들고 있던 것을 그대로 넘긴다("기본값으로 판정"이 아니라 "물어본 대로 판정").
+    next_required_dims: list[str] = []
     passed: bool = True
     weak: list[str] = []
     rule_version: Literal[1, 2] = 2  # 1 = 합계 >= 4 (기존 평가 자료), 2 = 요구 차원 모두 2점

@@ -7,6 +7,7 @@
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
+from app.domain.rubric import recall_question
 from app.rag.graph import build_agent_graph
 from app.rag.nodes import FINALIZE_CONFIRM_MESSAGE
 from app.rag.tools import make_tools
@@ -43,16 +44,15 @@ class _TurnResults:
 
 
 class FakeLLM:
-    """agent 노드(tool-calling) / 세션 첫 질문(invoke) / 구조화 출력(TopicList, RubricResult)
-    세 갈래를 한 객체로 흉내낸다. 갈래 구분은 실제로 들어온 프롬프트 모양으로 하므로,
-    배선이 어긋나면 여기서 드러난다."""
+    """agent 노드(tool-calling) / 구조화 출력(TopicList, RubricResult) 갈래를 한 객체로
+    흉내낸다. 갈래 구분은 실제로 들어온 프롬프트 모양으로 하므로, 배선이 어긋나면 여기서
+    드러난다. 인출 질문은 더 이상 LLM이 쓰지 않는다 — 코드 템플릿이라 이 fake를 안 탄다."""
 
     def __init__(self, *, topics=(), umbrella="", verdicts=("explained",), tool_plan=None, confirm_topics=None):
         self.topics = list(topics)
         self.umbrella = umbrella
         self.verdicts = list(verdicts)
         self.tool_plan = tool_plan or {}
-        self.recall_topics = []
         self.agent_calls = 0
         # confirm_finalize_node("정리할까요?" 답 처리)도 write_daily와 같은
         # with_structured_output(TopicList)을 타므로, 인스턴스당 러너 하나를 공유해 큐로
@@ -76,16 +76,7 @@ class FakeLLM:
         raise AssertionError(f"예상하지 못한 스키마: {schema}")
 
     def invoke(self, messages):
-        last_content = messages[-1].content if messages else ""
-
-        # write_daily가 세션을 열 때 첫 질문(generate_recall_question)만 이 경로를 탄다.
-        # 턴2 이후 질문은 decide()의 템플릿에서 나온다.
-        if isinstance(last_content, str) and "Ask about this topic:" in last_content:
-            topic = last_content.rsplit("Ask about this topic:", 1)[-1].strip()
-            self.recall_topics.append(topic)
-            return AIMessage(f"[인출] {topic}?")
-
-        # agent 노드 경로
+        # agent 노드 경로 — 질문은 전부 템플릿이라 LLM으로 오는 건 이것뿐이다.
         self.agent_calls += 1
         history = messages[1:]
         last_human_at = max(i for i, m in enumerate(history) if isinstance(m, HumanMessage))
@@ -157,10 +148,14 @@ def test_session_start_delivers_recall_question_verbatim(graph_env):
     converse(graph, "오늘 도커 공부했어", "t1")
     res = converse(graph, "이 주제로 시작", "t1")
 
-    assert res.answer == "[인출] 레이어 캐시?"      # agent가 다시 쓴 문장이 아니다
+    question, dims = recall_question("레이어 캐시")
+    assert res.answer == question                   # agent가 다시 쓴 문장이 아니다
     assert fake.agent_calls == 1                    # tool 호출 판단 1회로 끝 — 재진입 없음
     assert res.awaiting_topic_confirm is False
     assert res.saved_documents == []                # 아직 저장된 건 없다
+    # 질문이 요구한 차원이 상태에 실려야 다음 턴 판정이 그걸 쓴다
+    state = graph.get_state({"configurable": {"thread_id": "t1"}}).values
+    assert state["required_dims"] == list(dims) == ["definition", "mechanism"]
 
 
 def test_session_start_respects_deselected_topics(graph_env):
@@ -171,7 +166,7 @@ def test_session_start_respects_deselected_topics(graph_env):
     converse(graph, "오늘 도커 공부했어", "t1b")
     res = converse(graph, "이 주제로 시작", "t1b", selected_topics=["bind-mount", "네트워크"])
 
-    assert res.answer == "[인출] bind-mount?"        # 제외된 "레이어 캐시"는 묻지 않는다
+    assert res.answer == recall_question("bind-mount")[0]  # 제외된 "레이어 캐시"는 묻지 않는다
     state = graph.get_state({"configurable": {"thread_id": "t1b"}}).values
     assert state["pending"] == ["bind-mount", "네트워크"]
 
@@ -226,7 +221,7 @@ def test_finalize_confirmation_with_more_topics_resumes_session(graph_env):
 
     resumed = converse(graph, "쿠버네티스도 좀 봤어", "t5")
 
-    assert resumed.answer == "[인출] 쿠버네티스?"    # 새 토픽으로 인출 질문이 이어짐
+    assert resumed.answer == recall_question("쿠버네티스")[0]  # 새 토픽으로 인출 질문이 이어짐
     assert resumed.saved_documents == []             # 아직 저장 안 됨
 
     state = graph.get_state({"configurable": {"thread_id": "t5"}}).values
@@ -274,7 +269,7 @@ def test_answered_topic_is_not_asked_again(graph_env):
     second = converse(graph, "변경 없는 층 재사용", "t4")
     last = converse(graph, "호스트 디렉터리 연결", "t4")
 
-    assert first.answer == "[인출] 레이어 캐시?"
+    assert first.answer == recall_question("레이어 캐시")[0]
     assert "bind-mount" in second.answer and "레이어 캐시" not in second.answer
     assert last.answer == FINALIZE_CONFIRM_MESSAGE  # 다 다뤘으면 다시 묻지 않고 마무리 확인
 

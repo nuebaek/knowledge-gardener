@@ -112,18 +112,6 @@ TURN_PROMPT = ChatPromptTemplate.from_messages([
 ])
 
 
-RECALL_QUESTION_PROMPT = ChatPromptTemplate.from_messages([
-    ("system",
-     "You are running a retrieval-practice (인출 학습) study session. Ask the user to explain "
-     "the given topic in their OWN words. Write ONE short, natural question that fits the tone "
-     "and flow of the conversation so far — vary your wording, never reuse a fixed template. "
-     "Output only the question, nothing else. "
-     "CRITICAL: never explain, define, hint at, or reveal any part of the answer — the whole "
-     "point is that the user recalls it themselves."),
-    ("human", "Conversation so far:\n{conversation}\n\nAsk about this topic: {topic}"),
-])
-
-
 AGENT_SYSTEM_PROMPT = (
     "You are a study coach. You have five tools: `answer_question`, `write_daily`, "
     "`write_weekly`, `write_til`, and `visualize_mindmap`. Rely on each tool's own description "

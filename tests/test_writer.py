@@ -40,7 +40,7 @@ def test_save_docs_overwrite_replaces_same_file(isolated_writer):
 
 
 def test_write_weekly_note_regenerate_does_not_duplicate(isolated_writer, monkeypatch):
-    """이번에 고친 버그의 회귀 테스트: 같은 주를 두 번 생성해도 파일/카탈로그 row가 하나여야 함."""
+    """회귀 테스트: 같은 주를 두 번 생성해도 파일이 하나여야 함(덮어쓰기)."""
     monday = date.fromisoformat("2026-07-13")
     daily_entry = model.DailynoteEntry(date=monday, topic="LoRA", learned="...", related_concepts=["PEFT"])
     writer.save_docs("dailynote", "2026-07-13-lora", daily_entry, "daily body", title="LoRA")
@@ -57,5 +57,8 @@ def test_write_weekly_note_regenerate_does_not_duplicate(isolated_writer, monkey
 
     from app.core import catalog
 
-    rows = catalog.list_documents(catalog.DEFAULT_USER_ID, doc_type="weeklynote")
-    assert len(rows) == 1
+    # 학습 기록은 검색 대상 문서가 아니다 — 파일은 남지만 documents에는 등록되지 않는다
+    # (근거 오염 차단, tests/test_evidence_contamination.py).
+    uid = catalog.DEFAULT_USER_ID
+    assert catalog.list_documents(uid, doc_type="weeklynote") == []
+    assert catalog.list_documents(uid, doc_type="dailynote") == []

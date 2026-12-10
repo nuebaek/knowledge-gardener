@@ -19,6 +19,13 @@ _WRITER_TITLE_KEY = {"dailynote": "topic"}
 
 MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
 
+# 학습 기록 — 사용자가 **자기 말로** 설명한 것. 자료가 아니다.
+# documents에 넣지 않는다: 들어가면 색인(dense·BM25)과 전문검색에 함께 실려, 다음에 같은
+# 개념을 물었을 때 자기가 틀리게 말한 문장이 "자료 근거"로 인용된다. 런타임 필터가 아니라
+# 저장 위치로 막는 이유는, documents를 읽는 쪽이 앞으로 더 생기기 때문이다(위키 컴파일 등)
+# — 읽는 쪽마다 필터를 기억해야 하면 언젠가 한 곳이 잊는다. 기록의 집은 attempts다.
+LEARNING_RECORD_DOC_TYPES = frozenset({"dailynote", "weeklynote"})
+
 
 def _migrate(conn: sqlite3.Connection) -> int:
     """PRAGMA user_version + 번호순 SQL 파일. 이미 적용된 버전은 건너뛰므로 두 번 돌려도
@@ -80,6 +87,10 @@ def strip_frontmatter(text: str) -> str:
 
 
 def upsert_document(user_id: int, path: Path, *, source_type: str, doc_type: str, title: str) -> bool:
+    # 호출부(writer.save_docs · sync_from_disk)마다 같은 분기를 두지 않고 여기 한 곳에서
+    # 막는다 — 새 호출부가 생겨도 학습 기록이 검색 대상이 될 길이 없다.
+    if doc_type in LEARNING_RECORD_DOC_TYPES:
+        return False
     content = path.read_text(encoding="utf-8")
     content_hash = sha256(content.encode("utf-8")).hexdigest()
     source_path = _rel(path)

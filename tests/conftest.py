@@ -1,13 +1,19 @@
 import pytest
 
 from app.core import catalog
+from app.rag import graph as graph_module
 
 
 @pytest.fixture(autouse=True)
 def _telemetry_db(tmp_path_factory, monkeypatch):
     """계측이 모든 그래프 턴에서 켜지므로, 어떤 테스트도 실제 data/library.db에 쓰지 않게
-    전역으로 DB를 돌린다. catalog_db를 따로 요청한 테스트는 그 뒤에 잡히므로 덮어쓴다."""
-    monkeypatch.setattr(catalog, "DB_PATH", tmp_path_factory.mktemp("telemetry") / "library.db")
+    전역으로 DB를 돌린다. catalog_db를 따로 요청한 테스트는 그 뒤에 잡히므로 덮어쓴다.
+
+    체크포인트 파일도 같이 돌린다 — build_agent_graph()가 기본값으로 실제
+    data/checkpoints.sqlite를 열기 때문에, 안 돌리면 테스트가 운영 스레드에 섞인다."""
+    tmp = tmp_path_factory.mktemp("telemetry")
+    monkeypatch.setattr(catalog, "DB_PATH", tmp / "library.db")
+    monkeypatch.setattr(graph_module, "CHECKPOINTS_DB", tmp / "checkpoints.sqlite")
 
 
 @pytest.fixture
@@ -41,6 +47,8 @@ def isolated_corpus(catalog_db, monkeypatch):
     from app.services import corpus_service
 
     monkeypatch.setattr(corpus_service, "PROJECT_ROOT", catalog_db)
+    # 학습 기록은 documents에 없고 디스크에서 읽으므로 WRITER_DIR도 테스트 트리를 봐야 한다
+    monkeypatch.setattr(corpus_service, "WRITER_DIR", catalog_db / "data" / "writer")
     monkeypatch.setattr(
         corpus_service,
         "ALLOWED_ROOTS",

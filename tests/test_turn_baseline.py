@@ -175,7 +175,7 @@ def test_prompt_fingerprint_changes_with_prompt(monkeypatch):
     before = tb.prompt_fingerprint()
     from app.rag import prompts
 
-    monkeypatch.setattr(prompts, "RECALL_QUESTION_PROMPT", "바뀐 프롬프트")
+    monkeypatch.setattr(prompts, "TURN_PROMPT", "바뀐 프롬프트")
     assert tb.prompt_fingerprint() != before
 
 

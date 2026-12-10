@@ -33,11 +33,23 @@ FOLLOW_UP_ASK = {
     "connection": "그걸 비슷한 다른 개념과 비교하면 뭐가 다른지 설명해볼래?",
 }
 OFF_TOPIC_ASK = "지금 설명은 {topic}보다는 다른 얘기 같아. {topic}에 대해 아는 대로 다시 설명해볼래?"
-NEXT_TOPIC_ASK = (
-    "좋아. 다음은 {topic}. 네 말로 설명해볼래?",
-    "이번엔 {topic}에 대해 기억나는 대로 설명해줄래?",
-    "다음으로 {topic}, 어떻게 이해했는지 말해볼래?",
-)
+
+# 주제를 처음 여는 질문. 템플릿은 문장과 **그 질문이 요구하는 차원**을 함께 들고 있다 —
+# 판정이 쓰는 required_dims가 "기본값"이 아니라 "실제로 물어본 것"이 되는 지점이다.
+# 처음 보는 주제는 정의·원리를 묻는다. 적용·연결을 묻는 복습 질문은 아직 없고, 들어올
+# 자리는 이 표다(required_dims만 다른 항목 하나가 늘어난다).
+RECALL_TEMPLATES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "first_seen": (
+        ("definition", "mechanism"),
+        (
+            "{topic}, 그게 뭐고 어떻게 그렇게 되는지 네 말로 설명해볼래?",
+            "{topic}, 뭔지랑 왜 그렇게 되는지 기억나는 대로 설명해줄래?",
+            "{topic}, 정의랑 작동 과정을 네 말로 말해볼래?",
+        ),
+    ),
+}
+DEFAULT_RECALL_TEMPLATE = "first_seen"
+NEXT_TOPIC_LEAD = "좋아."  # 주제 사이를 잇는 말. 질문 문장 자체는 첫 질문과 같은 템플릿
 QUOTE_MAX = 40
 
 
@@ -109,8 +121,23 @@ def follow_up_question(topic: str, dim: str, quote: str | None) -> str:
     return f"{lead} {FOLLOW_UP_ASK[dim]}"
 
 
-def next_topic_question(topic: str | None) -> str | None:
-    return NEXT_TOPIC_ASK[len(topic) % len(NEXT_TOPIC_ASK)].format(topic=topic) if topic else None
+def recall_question(topic: str, template: str = DEFAULT_RECALL_TEMPLATE,
+                    *, lead: str = "") -> tuple[str, tuple[str, ...]]:
+    """주제를 여는 질문 문장 + 그 질문이 요구하는 차원.
+
+    문장은 주제 이름 길이로 돌려 쓴다 — 같은 주제엔 늘 같은 문장이고(결정적), 주제가
+    바뀌면 말투가 바뀐다. LLM을 부르지 않으니 새 용어가 섞이거나 답이 흘러나올 수 없다.
+    """
+    dims, variants = RECALL_TEMPLATES[template]
+    text = variants[len(topic) % len(variants)].format(topic=topic)
+    return (f"{lead} {text}" if lead else text), dims
+
+
+def next_topic_question(topic: str | None) -> tuple[str | None, tuple[str, ...]]:
+    """다음 주제로 넘어가는 질문. 그 주제의 첫 질문이므로 요구 차원도 같이 돌려준다."""
+    if not topic:
+        return None, ()
+    return recall_question(topic, lead=NEXT_TOPIC_LEAD)
 
 
 def decide(
@@ -128,9 +155,10 @@ def decide(
     explanation: str = "",
 ) -> TurnResult:
     """LLM은 관찰만, 판정과 질문은 여기서. verdict=태도, passed=통과, stay_on_topic=꼬리질문 여부."""
-    next_q = next_topic_question(next_topic)
+    next_q, next_dims = next_topic_question(next_topic)
     if skipped:
-        return TurnResult(verdict="skip", passed=False, next_question=next_q, rule_version=rule_version)
+        return TurnResult(verdict="skip", passed=False, next_question=next_q,
+                          next_required_dims=list(next_dims), rule_version=rule_version)
     # 다른 개념을 설명했으면 점수는 이 토픽의 이해가 아니다 — 0으로 본다.
     eff = {d: (scores.get(d, 0) if on_topic else 0) for d in DIMS}
     passed = is_passed(rule_version, eff, dims)
@@ -141,7 +169,9 @@ def decide(
             q = follow_up_question(topic, weakest_dim(rule_version, eff, dims), quote)
         else:
             q = OFF_TOPIC_ASK.format(topic=topic)
+        # 꼬리질문은 같은 주제를 더 파는 것이라 요구 차원은 그대로다.
         return TurnResult(verdict=verdict, stay_on_topic=True, passed=False, next_question=q,
-                          rule_version=rule_version)
+                          next_required_dims=list(required_dims(dims)), rule_version=rule_version)
     return TurnResult(verdict=verdict, passed=passed, weak=weak_dims(rule_version, eff, dims),
-                      next_question=next_q, rule_version=rule_version)
+                      next_question=next_q, next_required_dims=list(next_dims),
+                      rule_version=rule_version)
