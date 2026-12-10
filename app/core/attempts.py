@@ -41,6 +41,8 @@ def start(
     rule_version: int,
     wording: str,
     hinted: bool = False,
+    ladder_step: int = 0,
+    meta_reply: str | None = None,
 ) -> int:
     """판정 전에 답을 남기고 행 id를 돌려준다.
 
@@ -50,8 +52,8 @@ def start(
     with catalog._connect() as conn:
         return conn.execute(
             "INSERT INTO attempts (user_id, thread_id, turn_id, topic_label, question_text,"
-            " required_dims, hinted, wording, rule_version, created_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            " required_dims, hinted, wording, rule_version, ladder_step, meta_reply, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
             " ON CONFLICT(thread_id, turn_id) DO UPDATE SET"
             "   topic_label = excluded.topic_label,"
             "   question_text = excluded.question_text,"
@@ -59,24 +61,34 @@ def start(
             "   hinted = excluded.hinted,"
             "   wording = excluded.wording,"
             "   rule_version = excluded.rule_version,"
+            "   ladder_step = excluded.ladder_step,"
+            "   meta_reply = excluded.meta_reply,"
             "   rubric_json = NULL, verdict = NULL, passed = NULL, weak_dims = NULL,"
-            "   next_question = NULL"
+            "   next_question = NULL, question_source = NULL, excerpt_path = NULL"
             " RETURNING id",
             (user_id, thread_id, turn_id, topic, question_text, join_dims(required_dims),
-             int(hinted), wording, rule_version, _now()),
+             int(hinted), wording, rule_version, ladder_step, meta_reply, _now()),
         ).fetchone()[0]
 
 
 def finish(attempt_id: int, *, observation, result, model: str | None = None,
-           prompt_hash: str | None = None) -> None:
+           prompt_hash: str | None = None, next_question: str | None = None,
+           question_source: str | None = None, excerpt_path: str | None = None) -> None:
     """판정 결과를 같은 행에 채운다. `rubric_json`은 LLM 관찰 원본(+요구 차원)이라
-    규칙을 바꿨을 때 LLM 재호출 없이 다시 판정할 수 있다."""
+    규칙을 바꿨을 때 LLM 재호출 없이 다시 판정할 수 있다.
+
+    `question_source`는 다음 질문을 누가 썼는지(template · llm · llm_rejected). 검사기 탈락률이
+    그대로 품질 지표가 된다 — 작은 로컬 모델로 바꿀 때 전후를 비교할 유일한 숫자다.
+    """
     with catalog._connect() as conn:
         conn.execute(
             "UPDATE attempts SET rubric_json = ?, verdict = ?, passed = ?, weak_dims = ?,"
-            " next_question = ?, rule_version = ?, model = ?, prompt_hash = ? WHERE id = ?",
+            " next_question = ?, question_source = ?, excerpt_path = ?,"
+            " rule_version = ?, model = ?, prompt_hash = ? WHERE id = ?",
             (observation.model_dump_json(), result.outcome, int(result.passed),
-             join_dims(result.weak), result.next_question, result.rule_version,
+             join_dims(result.weak),
+             next_question if next_question is not None else result.next_question,
+             question_source, excerpt_path or None, result.rule_version,
              model, prompt_hash, attempt_id),
         )
 

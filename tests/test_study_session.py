@@ -118,11 +118,23 @@ def test_study_node_records_answer_and_asks_next_when_topics_remain():
     assert "bind-mount" in out["messages"][0].content               # 다음 토픽 질문 붙음
 
 
+def test_study_node_sends_dont_know_to_the_hint_step_not_to_the_next_topic():
+    """"모르겠어"는 바로 넘기지 않는다 — 힌트 칸으로 내려간다(자료가 없으면 거기서 말해준다)."""
+    study_node = _study_node_with(_rubric(skipped=True))
+    state = {"messages": [HumanMessage("모르겠어")],
+             "pending": ["레이어 캐시"], "answered": [], "seedlings": []}
+
+    out = study_node(state)
+
+    assert out["ladder_step"] == 2            # 힌트 칸
+    assert "pending" not in out               # 주제를 닫지 않았다
+
+
 def test_study_node_asks_finalize_confirmation_on_last_topic():
     """마지막 토픽이면: 바로 저장하지 않고 "정리할까요?" 확인부터 묻는다(awaiting_finalize=True).
     (곧장 저장하면 사용자가 더 얘기하고 싶어도 끊겨버리는 문제가 된다.)"""
     study_node = _study_node_with(_rubric(skipped=True))
-    state = {"messages": [HumanMessage("모르겠어")],
+    state = {"messages": [HumanMessage("모르겠어")], "ladder_step": 3,
              "pending": ["레이어 캐시"], "answered": [], "seedlings": []}
 
     out = study_node(state)
@@ -130,7 +142,7 @@ def test_study_node_asks_finalize_confirmation_on_last_topic():
     assert out["pending"] == []
     assert out["seedlings"] == [{"topic": "레이어 캐시", "user_wording": "모르겠어"}]
     assert out["awaiting_finalize"] is True
-    assert out["messages"][0].content == FINALIZE_CONFIRM_MESSAGE
+    assert out["messages"][0].content.endswith(FINALIZE_CONFIRM_MESSAGE)
     assert is_complete(out) is True
 
 
@@ -148,7 +160,7 @@ def test_study_node_stays_on_topic_without_touching_pending_when_deepening():
     assert "pending" not in out and "answered" not in out and "seedlings" not in out
     assert out["current_explanation"] == "추론은 prefill과 decode로 나뉘어"
     assert out["messages"][0].content.startswith("LLM Inference 얘기를 조금 더 해보자.")
-    assert out["followups"] == 1
+    assert out["ladder_step"] == 1
 
 
 def test_study_node_accumulates_explanation_across_deepen_then_resolve():
@@ -175,7 +187,7 @@ def test_study_node_accumulates_explanation_across_deepen_then_resolve():
         "explanation": "추론은 prefill과 decode로 나뉘어\nprefill은 kv cache 만들고, decode는 순차 생성",
     }]
     assert round2["current_explanation"] == ""
-    assert round2["followups"] == 0  # 다음 토픽은 상한을 새로 센다
+    assert round2["ladder_step"] == 0  # 다음 토픽은 사다리를 처음부터
 
 
 def test_study_node_stops_following_up_at_cap_and_records_weak_dims():
@@ -183,7 +195,8 @@ def test_study_node_stops_following_up_at_cap_and_records_weak_dims():
     (상한이 없으면 judge가 계속 얕다고 할 때 같은 토픽에서 무한 질문)."""
     study_node = _study_node_with(_rubric(depth=(1, 0, 1, 0)))
     state = {"messages": [HumanMessage("세 번째 시도")], "pending": ["Docker"],
-             "answered": [], "seedlings": [], "current_explanation": "첫 시도\n두 번째 시도", "followups": 2}
+             "answered": [], "seedlings": [], "current_explanation": "첫 시도\n두 번째 시도",
+             "ladder_step": 3}
 
     out = study_node(state)
 
@@ -193,7 +206,7 @@ def test_study_node_stops_following_up_at_cap_and_records_weak_dims():
         "user_wording": "첫 시도\n두 번째 시도\n세 번째 시도",
         "weak": ["definition", "mechanism"],  # 규칙 2 — 요구 차원만, 미관찰은 제외
     }]
-    assert out["followups"] == 0
+    assert out["ladder_step"] == 0
 
 
 def test_confident_but_hedged_deep_explanation_still_goes_to_seedling():

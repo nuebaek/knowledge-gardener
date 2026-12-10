@@ -106,9 +106,19 @@ def _seed_pre_005_note(base) -> None:
         )
 
 
+# 005 뒤에 생긴 마이그레이션이 attempts에 더한 열. 버전을 되돌릴 때 같이 되돌려야 한다.
+POST_005_COLUMNS = ("ladder_step", "question_source", "excerpt_path", "meta_reply")
+
+
 def _upgrade_to_005() -> None:
-    """user_version을 4로 되돌려 다음 접속 때 러너가 005를 적용하게 한다 = 업그레이드 그 순간."""
+    """user_version을 4로 되돌려 다음 접속 때 러너가 005를 적용하게 한다 = 업그레이드 그 순간.
+
+    버전만 되돌리면 러너가 006까지 다시 적용하려다 "이미 있는 열"로 터진다 — 그건 이
+    테스트가 보려는 것이 아니라 되돌리기를 덜 한 것이다. 열도 같이 되돌린다.
+    """
     with catalog._connect() as conn:
+        for column in POST_005_COLUMNS:
+            conn.execute(f"ALTER TABLE attempts DROP COLUMN {column}")
         conn.execute("PRAGMA user_version = 4")
 
 

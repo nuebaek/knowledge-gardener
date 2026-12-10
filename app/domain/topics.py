@@ -1,0 +1,88 @@
+"""주제 후보 검사 — 추출기가 뱉은 것을 그대로 믿지 않는다.
+
+학습자가 겪은 문제: 주제가 "문장 안에서 토큰 간 관계성"(자기 설명의 한 조각)이나
+"Rope에 대해 배웠어"(문장 하나)로 잡혔다. 추출 지시문이 "사용자 표현 그대로, 일반화 금지"
+라서 그 둘은 **지시를 어긴 게 아니라 잘 따른 결과**다. 그래서 지시문만 고치는 것으로는
+막히지 않는다 — 나온 결과를 여기서 거른다.
+
+거르는 것: 서술어로 끝나는 문장 · 너무 긴 것 · 다른 후보에 포함되는 것 ·
+학습자가 이번 세션에서 쓴 설명 문장과 많이 겹치는 것.
+전부 걸러지면 빈 목록을 돌려준다 — 가짜 주제로 세션을 여는 대신 다시 물어보게 한다.
+"""
+import re
+
+MAX_LEN = 25          # 개념 이름의 길이 상한. 이보다 길면 문장이지 주제가 아니다.
+MAX_WORDS = 4         # 개념 이름의 어절 상한
+OVERLAP_LIMIT = 0.6   # 학습자 설명과 이만큼 겹치면 설명의 조각으로 본다
+OVERLAP_MIN_WORDS = 3 # 겹침으로 버리는 건 긴 구절만 — 짧은 개념 이름은 설명에도 당연히 나온다
+
+# 부사격 조사가 붙은 어절이 있으면 개념 이름이 아니라 문장의 한 토막이다
+# ("문장 안에서 토큰 간 관계성"). 뜻이 갈리지 않는 두 글자 이상 조사만 본다.
+CLAUSE_JOSA = ("에서", "에게", "으로", "부터", "까지", "로서", "보다", "처럼", "한테", "라서")
+
+# "~에 대해 배웠어"처럼 주제 이름에 붙어 오는 꼬리. 떼어내면 개념 이름이 남는다.
+# 겹쳐 붙는 경우가 있어("배웠다고 했잖아") 더 떼어낼 게 없을 때까지 돌린다.
+TAIL_VERB = re.compile(
+    r"\s*(?:에\s*대해(?:서)?(?:만|는|도)?|에\s*관해(?:서)?|을|를|은|는|이|가)?\s*"
+    r"(?:배웠|배운|공부했|공부한|학습했|들었|봤|읽었|정리했|복습했|했)\S*$"
+)
+TAIL_ABOUT = re.compile(r"\s*(?:에\s*대해(?:서)?(?:만|는|도)?|에\s*관해(?:서)?)$")
+# 주제 이름 앞에 붙는 때 표현. "오늘 도커 공부했어" -> "도커".
+LEAD_PATTERN = re.compile(r"^(?:오늘|어제|그제|아까|방금|요즘|최근|이번\s*주|저번\s*주)\s*")
+# 떼어내도 서술어가 남으면 문장이다 — 개념 이름이 아니다.
+PREDICATE_END = re.compile(
+    r"(?:했어|했다|한다|이야|예요|에요|입니다|이다|야|임|거야|거든|더라|네요|습니다|어요"
+    r"|았어|었어|겠어|았다|었다|였다|웠다|했잖아|잖아|구나|다고|더군|네|군)$"
+)
+
+
+def _strip_tail(text: str) -> str:
+    out = LEAD_PATTERN.sub("", text.strip().strip("\"'“”‘’.,!?")).strip()
+    for _ in range(3):
+        stripped = TAIL_ABOUT.sub("", TAIL_VERB.sub("", out)).strip()
+        if stripped == out:
+            break
+        out = stripped
+    return out
+
+
+def _tokens(text: str) -> set[str]:
+    return set(re.findall(r"[A-Za-z0-9]+|[가-힣]{2,}", (text or "").lower()))
+
+
+def _overlap(topic: str, learner_text: str) -> float:
+    """주제 후보의 말이 학습자 설명에 얼마나 그대로 들어 있나.
+
+    조사·어미가 붙어 모양이 달라지므로 어절 앞 두 글자로 본다("단어" ~ "단어를").
+    """
+    t = _tokens(topic)
+    if not t:
+        return 1.0
+    pool = re.sub(r"[^0-9a-z가-힣]", "", (learner_text or "").lower())
+    return sum(1 for w in t if w[:2] in pool) / len(t)
+
+
+def clean_topics(candidates, learner_text: str = "") -> list[str]:
+    """쓸 수 있는 주제만 남긴다. 순서는 받은 그대로."""
+    kept: list[str] = []
+    for raw in candidates or ():
+        topic = _strip_tail(str(raw))
+        if len(topic) < 2 or len(topic) > MAX_LEN:
+            continue
+        if not _tokens(topic):   # 낱자·기호뿐("ㅇㅇ")이면 개념 이름이 아니다
+            continue
+        if PREDICATE_END.search(topic):          # 문장은 주제가 아니다
+            continue
+        words = topic.split()
+        if len(words) > MAX_WORDS:
+            continue
+        if any(len(w) >= 3 and w.endswith(CLAUSE_JOSA) for w in words):
+            continue
+        # 설명에서 통째로 떠온 긴 구절. 짧은 이름은 설명 안에도 당연히 나오니 제외한다.
+        if len(words) >= OVERLAP_MIN_WORDS and _overlap(topic, learner_text) >= OVERLAP_LIMIT:
+            continue
+        low = topic.lower()
+        if any(low in k.lower() or k.lower() in low for k in kept):  # 포함 관계 중복
+            continue
+        kept.append(topic)
+    return kept

@@ -1,0 +1,74 @@
+"""주제 후보 검사 — "Rope에 대해 배웠어"가 주제가 되지 않게.
+
+추출기는 "사용자 표현 그대로, 일반화 금지"라는 지시를 받는다. 그래서 문장 하나나 설명의
+한 조각이 나와도 지시를 어긴 게 아니다 — 나온 결과를 코드가 거른다.
+"""
+from langchain_core.messages import AIMessage, HumanMessage
+
+from app.domain.topics import clean_topics
+from app.rag.study_session import learner_said, retrospective_lines
+
+EXPLANATION = "셀프어텐션은 문장 안에서 토큰 간 관계성을 계산해서 다음 단어를 예측하는 메커니즘이야"
+
+
+def test_a_whole_sentence_becomes_the_concept_name():
+    assert clean_topics(["Rope에 대해 배웠어"]) == ["Rope"]
+    assert clean_topics(["오늘 도커 공부했어"]) == ["도커"]
+    assert clean_topics(["멀티 헤드 어텐션에 관해서 들었어"]) == ["멀티 헤드 어텐션"]
+    assert clean_topics(["Rope에 대해서만 배웠다고 했잖아"]) == ["Rope"]   # 꼬리가 겹쳐도
+
+
+def test_a_clause_lifted_out_of_an_explanation_is_dropped():
+    assert clean_topics(["문장 안에서 토큰 간 관계성"], EXPLANATION) == []
+    assert clean_topics(["다음 단어 예측"], EXPLANATION) == []
+
+
+def test_the_topic_itself_survives_even_though_it_appears_in_the_explanation():
+    """개념 이름은 설명 안에도 당연히 나온다 — 겹침만으로 버리면 진짜 주제가 사라진다."""
+    assert clean_topics(["셀프 어텐션", "멀티 헤드 어텐션"], EXPLANATION) == \
+        ["셀프 어텐션", "멀티 헤드 어텐션"]
+
+
+def test_a_sentence_that_still_has_a_predicate_is_dropped():
+    assert clean_topics(["이건 좀 어려웠다", "그게 핵심이야"]) == []
+
+
+def test_nested_duplicates_keep_only_the_first():
+    assert clean_topics(["self attention", "self attention의 QKV 계산"]) == ["self attention"]
+
+
+def test_an_overlong_candidate_is_dropped():
+    assert clean_topics(["아" * 40]) == []
+    assert clean_topics(["토큰 사이 관계를 계산하는 어텐션 구조 전반"]) == []  # 다섯 어절
+
+
+def test_everything_rejected_means_we_ask_again_instead_of_inventing_a_topic():
+    """빈 목록 = "뭘 공부했는지 조금 더 말해줄래요?"로 간다(가짜 주제로 세션을 열지 않는다)."""
+    assert clean_topics(["그게 핵심이야", "음 그렇구나 알겠어", "ㅇㅇ"], EXPLANATION) == []
+
+
+# ---------------- 추출기에 넣는 말 자체를 좁힌다 ----------------
+
+def test_only_what_the_learner_said_goes_to_the_extractor():
+    """봇 발화·도구 결과를 넣으면 봇이 되돌려준 인용이 다시 주제가 된다."""
+    messages = [
+        HumanMessage("오늘 셀프 어텐션 공부했어"),
+        AIMessage("셀프 어텐션, 그게 뭐고 어떻게 그렇게 되는지 네 말로 설명해볼래?"),
+        HumanMessage(EXPLANATION),
+        AIMessage("좋아. 다음은?"),
+        HumanMessage("오늘 배운 거 정리해줘"),
+    ]
+    lines = retrospective_lines(messages, said=EXPLANATION)
+
+    assert "오늘 셀프 어텐션 공부했어" in lines
+    assert "오늘 배운 거 정리해줘" in lines
+    assert EXPLANATION not in lines          # 이번 세션에서 한 설명은 주제의 재료가 아니다
+    assert "네 말로 설명해볼래" not in lines  # 봇 발화도 아니다
+
+
+def test_learner_said_collects_every_explanation_in_this_session():
+    state = {"answered": [{"topic": "A", "explanation": "에이 설명"}],
+             "seedlings": [{"topic": "B", "user_wording": "비 설명"}],
+             "current_explanation": "지금 쓰는 중"}
+    said = learner_said(state)
+    assert "에이 설명" in said and "비 설명" in said and "지금 쓰는 중" in said

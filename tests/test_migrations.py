@@ -37,7 +37,7 @@ EXPECTED_TABLES = {
     "llm_calls", "node_spans", "eval_runs",
 }
 
-LATEST_VERSION = 5
+LATEST_VERSION = 6
 
 
 def _tables(conn) -> set[str]:

@@ -11,7 +11,8 @@ from app.core.catalog import DEFAULT_USER_ID
 from app.rag.chain import apply_fallback, build_llm
 from app.rag.graph import build_rag_graph
 from app.rag.prompts import TOPIC_EXTRACT_PROMPT
-from app.rag.study_session import flatten_conversation, new_session
+from app.domain import topics as topic_rules
+from app.rag.study_session import learner_said, new_session, retrospective_lines
 from app.schemas.rag import TopicList
 from app.visualizer.visualizer import visualize_mindmap_text
 from app.writer.writer import write_weekly_note, write_tilnote
@@ -85,10 +86,13 @@ def make_tools(llm=None, qa_graph=None):
         Call this once to start. Do NOT summarize the material yourself — the session asks the
         user to explain each topic in their own words.
         """
-        conversation = flatten_conversation(state["messages"])
+        said = learner_said(state)
+        conversation = retrospective_lines(state["messages"], said)
         messages = TOPIC_EXTRACT_PROMPT.invoke({"conversation": conversation}).to_messages()
         topics = topic_extractor.invoke(messages)
-        session = new_session(topics.topics, topics.umbrella)
+        # 추출 결과를 그대로 믿지 않는다 — 문장·설명 조각은 주제가 아니다. 전부 걸러지면
+        # 가짜 주제로 세션을 여는 대신 다시 물어본다(아래 pending 비었을 때의 길).
+        session = new_session(topic_rules.clean_topics(topics.topics, said), topics.umbrella)
 
         if not session["pending"]:
             return Command(update={"messages": [

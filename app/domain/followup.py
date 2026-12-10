@@ -1,0 +1,303 @@
+"""꼬리질문의 문장 — 사다리 한 칸, 질문 한 문장, 그리고 그 문장을 통과시킬지 말지.
+
+규칙(통과/미달)은 `rubric.py`가 가진다. 여기는 **무엇을 어떤 말로 물을지**만 다룬다.
+흐름은 코드가 쥐고, 1·2칸의 문장만 LLM이 쓰고, 쓴 문장은 아래 검사기를 통과해야 나간다.
+하나라도 걸리면 같은 칸·같은 차원의 고정 문장으로 떨어진다 — 품질 하한이 템플릿이라
+작은 로컬 모델로 내려도 사용자에게 가는 문장은 나빠지지 않는다.
+
+사다리 네 칸은 AutoTutor/OpenTutor의 대화 수(dialogue moves)에 맞췄다.
+
+    0칸  주제 여는 질문                        (template)
+    1칸  pump/probe   — 빠진 것에 대한 열린 질문
+    2칸  hint + prompt — 힌트(자료 발췌 또는 학습자 자신의 말) + **좁힌** 질문 하나
+    3칸  assertion    — 자료 발췌를 출처와 함께 보여주고 self-explanation 요청
+    종료 summary      — 넘어갈 때의 한 줄 피드백(맞은 것 인용 + 빠진 것)
+
+2칸의 핵심은 "좁힘"이다. 1칸처럼 또 열린 질문을 하면 같은 질문을 말만 바꿔 되묻는 것과
+같아져서, 사용자가 겪은 "같은 말 반복"이 그대로 돌아온다. 그래서 2칸은 빠진 조각 하나
+(단어 하나 또는 관계 하나)만 묻는다.
+
+힌트는 **절대 모델 지식에서 나오지 않는다.** 학습자가 올린 자료의 발췌, 아니면 학습자가
+방금 한 말. 둘 다 없으면 힌트 없이 간다. 3칸에서 자료에 해당 대목이 없으면 지어내지 않고
+없다고 말하고 🌱로 남긴다.
+
+차원별 질문 틀은 Paul의 소크라테스 질문 분류를 따른다: 정의→해명, 원리→근거/이유,
+적용→함의/결과, 연결→다른 관점과의 비교.
+
+검사기 항목은 AI 튜터 평가 분류(실수 식별 / 답 노출 금지 / 실행 가능한 안내 / 일관성)에서
+가져왔다: 3칸 전에는 답을 노출하지 않고(새 용어 금지, 2칸은 힌트 출처의 용어만 허용),
+한 턴은 질문 하나로 끝나며, 넘어갈 때의 피드백은 빠진 것을 반드시 말한다.
+
+한 차원에만 매달리지 않게, 요구 차원이 둘 이상 약하면 다음 칸은 직전과 다른 차원을
+겨눌 수 있다. 이미 한 질문은 전부 모아 두고 비슷한 문장을 다시 내보내지 않는다.
+
+출처:
+  - Graesser et al. (AutoTutor) / Nye et al. 2014 (OpenTutor) — pump·hint·prompt·assertion·summary
+  - Chi et al. 1994 — prompted self-explanation (3칸의 "왜 그런지 네 말로")
+  - Paul 1990; Paul & Elder — 소크라테스 질문 분류(차원별 질문 틀)
+  - Maurya et al. 2025 — AI 튜터 응답 평가 통합 분류(검사기 항목)
+"""
+import re
+from collections.abc import Iterable
+
+from app.schemas.rag import DIMS
+
+PROBE_STEP = 1      # pump/probe
+HINT_STEP = 2       # hint + 좁힌 질문
+ASSERT_STEP = 3     # assertion + self-explanation
+LAST_STEP = ASSERT_STEP
+MOVE_ON = None      # next_step 자리의 "이 주제는 끝"
+
+QUESTION_MIN = 8
+QUESTION_MAX = 160
+DUP_THRESHOLD = 0.6   # 정규화 3-gram 자카드 — 이 이상이면 "같은 질문"으로 본다
+HINT_MAX = 60         # 2칸 힌트로 보여줄 발췌 길이 상한(전문은 3칸에서 보여준다)
+
+# 차원별 질문 틀. probe=열린 질문(1칸), narrow=조각 하나만 묻는 좁힌 질문(2칸),
+# nudge=내용 없는 답에 다시 청할 때의 짧은 한마디. LLM 문장이 검사를 통과하지 못하면
+# 이 표가 그대로 나간다 — 그래서 칸마다, 차원마다 다른 문장이어야 한다.
+FRAMES: dict[str, dict[str, str]] = {
+    "definition": {   # 해명(clarification)
+        "probe": "네 말로 하면 그게 정확히 무슨 뜻이야?",
+        "narrow": "네가 쓴 말 중에서 그게 '무엇'인지 가리키는 단어 하나만 골라볼래?",
+        "nudge": "그게 뭐야?",
+    },
+    "mechanism": {    # 근거·이유(reasons/evidence)
+        "probe": "왜 그렇게 되는 거야?",
+        "narrow": "그 과정에서 가장 먼저 일어나는 단계 하나만 말해볼래?",
+        "nudge": "왜 그렇게 돼?",
+    },
+    "application": {  # 함의·결과(implications/consequences)
+        "probe": "이걸 쓰면 무슨 일이 생기고 어디에 쓰는지 말해볼래?",
+        "narrow": "네가 직접 본 상황 하나만 예로 들어볼래?",
+        "nudge": "어디에 써?",
+    },
+    "connection": {   # 다른 관점과의 비교(alternative viewpoints)
+        "probe": "비슷한 다른 방식과 비교하면 뭐가 달라?",
+        "narrow": "그 둘 사이에 다른 점 하나만 말해볼래?",
+        "nudge": "뭐랑 달라?",
+    },
+}
+DIM_ORDER = ("mechanism", "application", "connection", "definition")  # 동점이면 앞쪽을 먼저
+
+# 피드백에서 "빠진 것"을 사람 말로. 모델 지식이 아니라 "무엇을 아직 안 말했나"일 뿐이다.
+DIM_MISSING = {
+    "definition": "그게 정확히 뭔지",
+    "mechanism": "왜 그렇게 되는지",
+    "application": "어디에 쓰는지",
+    "connection": "다른 개념과 뭐가 다른지",
+}
+
+ASSERT_TEMPLATE = (
+    '그럼 같이 보자. 네가 올린 자료에는 이렇게 적혀 있어.\n'
+    '  "{excerpt}"  (출처: {source})\n'
+    '이 문장이 왜 그렇게 되는지 네 말로 설명해볼래?'
+)
+NO_MATERIAL_MESSAGE = (
+    "이건 네가 올린 자료에도 없네. 내가 지어내서 알려주진 않을게 — 🌱로 남겨두고 "
+    "자료를 보충한 다음에 다시 물어볼게."
+)
+ACK_WITH_QUOTE = '아, 맞다 — 네가 말한 건 "{quote}"였어. '
+ACK_PLAIN = "아, 맞다. 내가 놓쳤네. "
+EMPTY_NUDGE = "아직 설명이 안 나왔어 — 한 문장이라도 좋아. {nudge}"
+MAX_EMPTY_NUDGES = 2  # 이보다 더 보채지 않고 한 칸 내려간다
+
+# 내용이 0인 답. 길이로 가려내면 "회전 방식"처럼 짧고 진짜인 답을 잡아먹으니 목록으로 둔다.
+EMPTY_REPLIES = frozenset("""
+ㅇㅇ ㅇ ㅇㅋ ㅇㅈ ㄴㄴ ㄱㄱ ㅋㅋ ㅋ ㅎㅎ ㅎ 응 어 음 아 네 예 넵 옹 그래 그치 맞아 맞어 ok 오키 굳
+""".split())
+# "방금 설명했잖아" 류 — 새 내용이 아니라 "이미 말했다"는 신호다.
+META_MARKERS = ("설명했", "설명 했", "설명한거", "설명한 거", "말했잖", "말했어", "말했는데",
+                "방금 말", "아까 말", "했잖아", "했는데 방금", "말한건", "말한 건")
+# 포기 신호. 내용을 담은 긴 문장은 제외한다(그건 그냥 답이고 judge의 hedged가 잡는다).
+GIVE_UP_MARKERS = ("몰라", "모르겠", "모름", "기억 안", "기억안", "패스", "넘어가", "스킵")
+GIVE_UP_MAX_LEN = 15
+
+# 질문에 늘 써도 되는 말 — 질문을 만드는 데 필요한 말이고 답을 알려주지 않는다. 차원별
+# 질문 틀의 문장들도 같이 넣는다(템플릿이 통과하지 못하는 검사기는 쓸 수 없다).
+# 검사는 어절 앞 두 글자로 한다: 한국어는 같은 말에 조사·어미가 붙어 모양이 바뀌는데
+# ("쓰다/쓰면/쓰는"), 앞 두 글자는 거의 그대로 남는다. 느슨한 쪽으로 틀리게 맞춘 것이다 —
+# 멀쩡한 질문이 탈락해 템플릿으로 떨어지는 쪽이, 새 용어 하나를 놓치는 쪽보다 아깝다.
+SCAFFOLD_TEXT = " ".join((
+    "그게 그거 그건 그걸 그런 그렇게 그래 그럼 그와 그중 거기 여기 저기",
+    "이게 이거 이건 이걸 이런 이렇게 이와 이중 저거 그것 이것",
+    "무슨 무엇 뭐 뭔 뭘 뭐라고 어떻게 어떤 어디 언제 어느 얼마 몇 왜 방금 아까",
+    "네가 너는 니가 내가 우리 사람",
+    "말 말로 말해 말할 말은 말을 말이 말고 한마디 설명 얘기 이야기",
+    "다시 아직 먼저 가장 제일 조금 좀 더 또 중에 직접 정확 결국 한번 하나 하나만 둘 셋 한",
+    "있어 있는 없어 없는 되는 된다 된 될까 돼 되게 하는 한다 하면 해볼래 해봐 해줄래 할까 했어 함께",
+    "쓰는 쓰면 쓴다 써 썼 쓸 안 못 꼭",
+    "생기고 생긴다 생겨 일어나는 나오는 나와 들어 들지 골라볼래 짚어 가리키는 일이 것",
+    "보자 보면 볼래 봐 봤 본 같은 같아 다른 다르게 달라 차이 구분 비슷한 비교",
+    "뜻 뜻이야 뜻하는 뜻한다 의미 이유 과정 단계 방식 상황 경우 부분 지점 예로 예를 예시 단어 문장",
+    "자료 적혀 적힌 노트 출처 거야 건지 인지 일까 라고 라는 에서 으로 에게 부터 까지",
+    "했는데 했지 했어 했을 했던 하지 하고 하는데 하거나 되는데 되면 된다면 인데 이고 이지",
+    "라서 따라 따르면 어서 면서 지만 거든 근데 그런데 하자 보니 뿐 만약 혹시 그냥 바로",
+    "뭐가 뭐를 뭐야 뭔지 뭘로 어째 왜냐 그래서 그러면 아니면 혹은 또는 그리고 그러니",
+    "쪽이 쪽을 쪽은 둘을 둘이 둘 사이 셋을 결과 결과로 값 값이 값을 이름 종류 차례 순서",
+))
+
+def _normalize(text: str) -> str:
+    return re.sub(r"[^0-9a-z가-힣]", "", (text or "").lower())
+
+
+def _trigrams(text: str) -> set[str]:
+    s = _normalize(text)
+    if len(s) < 3:
+        return {s} if s else set()
+    return {s[i:i + 3] for i in range(len(s) - 2)}
+
+
+def similarity(a: str, b: str) -> float:
+    """정규화 3-gram 자카드. 어미·공백·인용부호만 바꾼 같은 질문을 잡기 위한 것."""
+    ta, tb = _trigrams(a), _trigrams(b)
+    if not ta or not tb:
+        return 1.0 if ta == tb else 0.0
+    return len(ta & tb) / len(ta | tb)
+
+
+def is_repeat(text: str, asked: Iterable[str]) -> bool:
+    return any(similarity(text, prev) >= DUP_THRESHOLD for prev in asked or ())
+
+
+_TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9_+./-]*|[0-9]+|[가-힣]+")
+
+
+def _reveals_new_term(text: str, allowed: str) -> str | None:
+    """학습자도 자료도 쓰지 않은 용어를 돌려준다(없으면 None) — 그게 '답 노출'이다."""
+    pool = _normalize(f"{allowed} {SCAFFOLD_TEXT}")
+    lower = f"{allowed} {SCAFFOLD_TEXT}".lower()
+    for token in _TOKEN.findall(text or ""):
+        if len(token) < 2:
+            continue
+        if token[0].isascii():
+            if token.lower() in lower:
+                continue
+            return token
+        if token[:2] in pool:   # 조사·어미는 떨어져 나가도 앞 두 글자는 남는다
+            continue
+        return token
+    return None
+
+
+def validate_question(text, *, allowed_text: str, asked: Iterable[str] = ()) -> str | None:
+    """통과면 None, 떨어지면 이유 문자열. 떨어진 문장은 쓰지 않고 템플릿으로 간다."""
+    if not isinstance(text, str):
+        return "문장이 아님"
+    q = " ".join(text.split())
+    if not (QUESTION_MIN <= len(q) <= QUESTION_MAX):
+        return f"길이({len(q)})"
+    if q.count("?") != 1 or not q.endswith("?"):
+        return "질문 하나로 끝나지 않음"
+    if is_repeat(q, asked):
+        return "이미 한 질문과 거의 같음"
+    leaked = _reveals_new_term(q, allowed_text)
+    if leaked:
+        return f"새 용어 노출: {leaked}"
+    return None
+
+
+def next_step(step: int, *, skipped: bool = False) -> int | None:
+    """미달이면 반드시 한 칸 내려간다 — 제자리에 머무는 경로는 없다(같은 질문 반복의 원인).
+
+    포기 신호("몰라")는 바로 넘기지 않고 힌트 칸부터 — 못 꺼낸 지점을 표시한 직후가
+    자료를 보기에 가장 좋은 때다. 마지막 칸이면 통과든 미달이든 넘어간다.
+    """
+    if step >= LAST_STEP:
+        return MOVE_ON
+    nxt = step + 1
+    return max(nxt, HINT_STEP) if skipped else nxt
+
+
+def pick_dim(weak: Iterable[str], last_dim: str | None = None) -> str:
+    """다음에 겨눌 차원. 약한 차원이 둘 이상이면 직전과 다른 쪽으로 돌린다(한 곳 고착 방지)."""
+    candidates = [d for d in DIM_ORDER if d in set(weak or ())] or list(DIM_ORDER)
+    if last_dim in candidates and len(candidates) > 1:
+        return candidates[(candidates.index(last_dim) + 1) % len(candidates)]
+    return candidates[0]
+
+
+def hint_lead(excerpt: str = "", quote: str = "") -> str:
+    """2칸의 힌트. 자료 발췌가 있으면 그것, 없으면 학습자 자신의 말. 모델 지식은 쓰지 않는다."""
+    if excerpt:
+        short = excerpt if len(excerpt) <= HINT_MAX else excerpt[:HINT_MAX].rstrip() + "…"
+        return f'자료에는 "{short}"라고 적혀 있어. '
+    if quote:
+        return f'네가 "{quote}"라고 한 데서 이어가 보자. '
+    return ""
+
+
+def hint_source_text(excerpt: str = "", quote: str = "") -> str:
+    """2칸에서 새 용어로 쓰는 게 허용되는 출처 — 힌트에 실제로 들어간 말뿐."""
+    return excerpt or quote or ""
+
+
+def assertion_question(excerpt: str, source: str) -> str:
+    return ASSERT_TEMPLATE.format(excerpt=excerpt, source=source)
+
+
+def empty_nudge(dim: str) -> str:
+    return EMPTY_NUDGE.format(nudge=FRAMES[dim]["nudge"])
+
+
+def acknowledge(quote: str = "") -> str:
+    return ACK_WITH_QUOTE.format(quote=quote) if quote else ACK_PLAIN
+
+
+def build_question(step: int, dim: str, *, quote: str = "", excerpt: str = "", source: str = "",
+                   learner_words: str = "", topic: str = "", asked: Iterable[str] = (),
+                   write=None) -> tuple[str, str]:
+    """(질문 문장, 누가 썼나). 누가 썼나 = template · llm · llm_rejected(검사 탈락 → 템플릿).
+
+    3칸은 템플릿만 쓴다 — 자료 문장을 그대로 보여주는 자리라 LLM이 손댈 게 없다.
+    """
+    if step >= ASSERT_STEP:
+        return assertion_question(excerpt, source), "template"
+
+    lead = f'방금 "{quote}"라고 했는데, ' if quote else ""
+    if step == HINT_STEP:
+        lead = hint_lead(excerpt, quote)
+        fallback = f'{lead}{FRAMES[dim]["narrow"]}'
+        allowed_extra = hint_source_text(excerpt, quote)
+    else:
+        fallback = f'{lead}{FRAMES[dim]["probe"]}' if lead else f"{topic} 얘기를 조금 더 해보자. {FRAMES[dim]['probe']}"
+        allowed_extra = ""
+
+    if write is None:
+        return fallback, "template"
+    allowed = " ".join(filter(None, (learner_words, topic, allowed_extra)))
+    try:
+        candidate = write(step=step, dim=dim, quote=quote, hint=allowed_extra,
+                          topic=topic, learner_words=learner_words, asked=list(asked or ()))
+    except Exception:
+        return fallback, "llm_rejected"
+    if validate_question(candidate, allowed_text=allowed, asked=asked) is None:
+        return " ".join(candidate.split()), "llm"
+    return fallback, "llm_rejected"
+
+
+def feedback_line(quote: str = "", weak: Iterable[str] = (), *, assisted: bool = False) -> str:
+    """넘어갈 때의 한 줄 — 맞은 것은 학습자 말 그대로 인용하고, 빠진 것은 반드시 말한다."""
+    head = "좋아, 자료를 보고 정리했네" if assisted else "좋아"
+    parts = [f'{head} — "{quote}"까지는 정확해.' if quote else f"{head}."]
+    missing = [DIM_MISSING[d] for d in DIMS if d in set(weak or ())]
+    if missing:
+        parts.append(f"{', '.join(missing)}는 아직 안 나왔어.")
+    elif not assisted:
+        parts.append("물어본 건 다 나왔어.")
+    if assisted:
+        parts.append("자료 없이도 나오는지 복습 때 다시 물어볼게.")
+    return " ".join(parts)
+
+
+def classify_reply(text: str) -> str:
+    """"" (보통 답) · empty(내용 0) · meta("설명했잖아") · give_up("몰라"). 판정 LLM 앞에서 돈다."""
+    raw = (text or "").strip()
+    stripped = re.sub(r"[\s.!~?,·…]+", "", raw)
+    if not stripped or stripped.lower() in EMPTY_REPLIES:
+        return "empty"
+    if any(m in raw for m in META_MARKERS):
+        return "meta"
+    if len(stripped) <= GIVE_UP_MAX_LEN and any(m in raw for m in GIVE_UP_MARKERS):
+        return "give_up"
+    return ""

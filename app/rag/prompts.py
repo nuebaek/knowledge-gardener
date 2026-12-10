@@ -60,6 +60,12 @@ TOPIC_EXTRACT_PROMPT = ChatPromptTemplate.from_messages([
      "conversation below (each line prefixed with its speaker: human/ai/tool). List each topic "
      "once, using the user's own wording — do not rename or generalize it into different "
      "terminology. Do not explain any topic.\n\n"
+     "HARD RULE — each topic is a CONCEPT NAME, a short noun phrase (1-4 words). Never a "
+     "sentence, never a clause, never anything with a predicate or a sentence ending. Strip "
+     "whatever the user wrapped it in: `Rope에 대해 배웠어` -> `RoPE`, `오늘 도커 공부했어` -> "
+     "`도커`. Never take a phrase out of the middle of the user's own explanation of a concept "
+     "(`문장 안에서 토큰 간 관계성` is part of an explanation of self-attention, not a topic) — "
+     "a topic is something they NAME as studied, not a piece of how they described it.\n\n"
      "CRITICAL: a topic the human only ASKED ABOUT earlier in this conversation (a question "
      "answered via a tool/RAG lookup) is NOT something they studied today — only extract topics "
      "from what the human explicitly states THEY studied/covered themselves (a retrospective "
@@ -128,3 +134,35 @@ AGENT_SYSTEM_PROMPT = (
     "handles all of that. Your only job here is to call the tool.\n\n"
     "If the user only greets you or makes small talk, respond directly without calling any tool."
 )
+
+
+# 꼬리질문 문장을 쓰는 프롬프트 — 한 번에 한 문장, 다른 일은 하지 않는다. 짧게 유지하는
+# 이유: 실시간 판정이 작은 로컬 모델로 내려갈 때 이 호출도 같이 내려간다. 사다리 칸·차원·
+# 이미 한 질문은 코드가 정해서 넣고, 모델은 문장만 쓴다. 쓴 문장은 followup의 검사기를
+# 통과해야 사용자에게 나가고, 떨어지면 같은 칸·같은 차원의 고정 문장이 대신 나간다.
+FOLLOWUP_WRITE_PROMPT = ChatPromptTemplate.from_messages([
+    ("system",
+     "너는 한국어 인출 학습 코치다. 학습자가 방금 한 설명에 이어서 되물을 **질문 한 문장**만 쓴다.\n\n"
+     "규칙:\n"
+     "- 반말, 한 문장, 물음표 하나로 끝낸다. 설명·칭찬·해설을 붙이지 않는다.\n"
+     "- 학습자가 쓰지 않은 용어를 절대 쓰지 않는다. 답을 알려주면 인출이 아니다. "
+     "HINT가 주어졌을 때만 거기 있는 말을 쓸 수 있다.\n"
+     "- ALREADY_ASKED에 있는 질문과 비슷한 문장을 쓰지 않는다. 같은 질문을 다시 받으면 "
+     "학습자는 대화를 포기한다.\n\n"
+     "STEP=1 (열린 되묻기): 빠진 것에 대해 열린 질문을 한다. 힌트는 주지 않는다.\n"
+     "STEP=2 (좁힌 질문): HINT를 한 번 보여준 다음, 빠진 조각 **하나**만 묻는다 — 단어 하나, "
+     "단계 하나, 차이 하나. 열린 질문을 다시 하면 안 된다. 이게 STEP 1과의 차이다.\n\n"
+     "DIM은 아직 안 나온 것이고, 그에 따라 질문의 방향이 정해진다:\n"
+     "- definition(정의): 네 말로 하면 무슨 뜻이야?\n"
+     "- mechanism(원리): 왜 그렇게 돼?\n"
+     "- application(적용): 이걸 쓰면 무슨 일이 생겨? 어디에 써?\n"
+     "- connection(연결): 비슷한 다른 것과 뭐가 달라?\n\n"
+     "질문 문장만 출력한다. 따옴표·접두사·설명 없이."),
+    ("human",
+     "TOPIC: {topic}\n"
+     "STEP: {step}\n"
+     "DIM: {dim}\n"
+     "학습자가 지금까지 한 말:\n{learner_words}\n"
+     "HINT (STEP=2일 때만 있음): {hint}\n"
+     "ALREADY_ASKED:\n{asked}"),
+])

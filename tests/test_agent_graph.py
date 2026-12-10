@@ -115,10 +115,12 @@ def graph_env(isolated_writer, monkeypatch):
     def _fake_search(topic):
         return [f"data/processed/{topic}.md"]
 
-    def _build(**kwargs):
+    def _build(excerpt=("", ""), **kwargs):
+        # 2칸 힌트·3칸 발췌가 읽는 자료. 기본값은 "자료에 해당 대목이 없다".
         fake = FakeLLM(**kwargs)
         tools = make_tools(llm=fake, qa_graph=_FakeQAGraph())
-        return fake, build_agent_graph(llm=fake, tools=tools, search_sources=_fake_search, judge_llm=fake)
+        return fake, build_agent_graph(llm=fake, tools=tools, search_sources=_fake_search,
+                                       judge_llm=fake, search_excerpt_fn=lambda topic: excerpt)
 
     return _build
 
@@ -189,7 +191,7 @@ def test_session_completes_and_reports_exactly_one_saved_document(graph_env):
 
     confirm = converse(graph, "호스트 디렉터리를 컨테이너에 그대로 붙이는 것", "t2")
     assert confirm.saved_documents == []            # 아직 안 저장됨 — 확인부터 물어봄
-    assert confirm.answer == FINALIZE_CONFIRM_MESSAGE
+    assert confirm.answer.endswith(FINALIZE_CONFIRM_MESSAGE)  # 앞에 한 줄 피드백이 붙는다
 
     last = converse(graph, "아니 없어", "t2")
 
@@ -216,7 +218,7 @@ def test_finalize_confirmation_with_more_topics_resumes_session(graph_env):
     converse(graph, "오늘 도커 공부했어", "t5")
     converse(graph, "이 주제로 시작", "t5")
     confirm = converse(graph, "변경 없는 층 재사용", "t5")
-    assert confirm.answer == FINALIZE_CONFIRM_MESSAGE
+    assert confirm.answer.endswith(FINALIZE_CONFIRM_MESSAGE)  # 앞에 한 줄 피드백이 붙는다
     assert confirm.saved_documents == []
 
     resumed = converse(graph, "쿠버네티스도 좀 봤어", "t5")
@@ -238,14 +240,20 @@ def test_all_skip_session_keeps_every_topic_as_seedling(graph_env, isolated_writ
 
     converse(graph, "오늘 도커 공부했어", "t3")
     converse(graph, "이 주제로 시작", "t3")
-    skip1 = converse(graph, "모르겠어", "t3")
-    skip2 = converse(graph, "이것도 패스", "t3")  # 마지막 토픽 skip → "정리할까요?" 확인 질문
+    # "모르겠어"는 바로 넘기지 않고 힌트 칸으로 간다. 자료에 해당 대목이 없으니 그 다음
+    # 칸에서 없다고 말하고 🌱로 넘긴다 — 토픽마다 두 번 묻고 끝난다.
+    hint1 = converse(graph, "모르겠어", "t3")
+    skip1 = converse(graph, "그래도 모르겠어", "t3")
+    hint2 = converse(graph, "이것도 패스", "t3")
+    skip2 = converse(graph, "그것도 모르겠어", "t3")  # 마지막 토픽 → "정리할까요?" 확인 질문
     last = converse(graph, "아니 없어", "t3")  # 확인에 "없다"고 답해야 실제로 저장됨
 
+    assert hint1.recall == [] and hint2.recall == []   # 아직 주제를 닫지 않았다
     # 문서로 저장되기 전에도, 패스한 그 턴의 응답에 바로 "다시 꺼내볼 것"이 실려야
     # 채팅 화면에서 finalize를 기다리지 않고 인라인으로 보여줄 수 있다.
     assert skip1.recall == ["레이어 캐시"]
     assert skip2.recall == ["bind-mount"]
+    assert "자료에도 없네" in skip1.answer   # 지어낸 발췌 대신 없다고 말한다
     assert last.recall == []  # 확인 질문 답변 턴엔 새로 seedling된 게 없음
 
     state = graph.get_state({"configurable": {"thread_id": "t3"}}).values
@@ -271,7 +279,7 @@ def test_answered_topic_is_not_asked_again(graph_env):
 
     assert first.answer == recall_question("레이어 캐시")[0]
     assert "bind-mount" in second.answer and "레이어 캐시" not in second.answer
-    assert last.answer == FINALIZE_CONFIRM_MESSAGE  # 다 다뤘으면 다시 묻지 않고 마무리 확인
+    assert last.answer.endswith(FINALIZE_CONFIRM_MESSAGE)  # 다 다뤘으면 다시 묻지 않고 마무리 확인
 
 
 # ---------------- 저장/비저장 툴의 응답 형태 ----------------

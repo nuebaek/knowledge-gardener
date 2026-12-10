@@ -10,6 +10,7 @@ import os
 from collections.abc import Iterable, Mapping
 from typing import Literal
 
+from app.domain import followup
 from app.schemas.rag import DIMS, TurnResult
 # 요구 차원이 주어지지 않았을 때의 기본값: 처음 보는 주제는 정의·원리를 묻는다.
 # 적용·연결은 복습에서 묻는다. 질문 템플릿이 요구 차원을 직접 넘기기 전까지 이 값이 쓰인다.
@@ -21,17 +22,11 @@ DEFAULT_RULE_VERSION = 2  # 제품 기본값 = 요구 차원 모두 2점
 # 원리를 묻지 않은 질문에서는 원리를 아예 채점하지 않으므로 같은 문제가 생기지 않는다.
 PASS_DEPTH = int(os.getenv("PASS_DEPTH", "4"))
 PASS_SCORE = 2  # 규칙 2: 요구 차원마다 필요한 점수
-MAX_FOLLOWUPS = 2  # 같은 토픽 꼬리질문 상한 — 없으면 judge가 계속 얕다고 할 때 무한 질문
+# 같은 토픽에서 되물을 수 있는 횟수 = 사다리 칸 수. 상한이 없으면 judge가 계속 얕다고
+# 할 때 무한 질문이 된다. 칸마다 질문이 달라지는 것은 followup.py가 보장한다.
+MAX_FOLLOWUPS = followup.LAST_STEP
 
-# 질문 문장은 LLM이 쓰지 않는다 — 가장 약한 요구 차원 + 사용자 원문 인용으로 코드가 만든다.
-# "사용자가 한 말만 쓴다"·"답을 흘리지 않는다"가 구조로 보장되고, judge 출력도 짧아진다.
-FOLLOW_UP_ORDER = ("mechanism", "application", "connection", "definition")  # 동점이면 앞쪽을 묻는다
-FOLLOW_UP_ASK = {
-    "definition": "그게 정확히 뭔지 한 문장으로 정의해볼래?",
-    "mechanism": "그게 왜, 어떻게 그렇게 되는지 과정을 설명해볼래?",
-    "application": "그걸 실제로 언제, 어떤 상황에서 쓰는지 예를 들어볼래?",
-    "connection": "그걸 비슷한 다른 개념과 비교하면 뭐가 다른지 설명해볼래?",
-}
+FOLLOW_UP_ORDER = followup.DIM_ORDER  # 동점이면 앞쪽을 묻는다
 OFF_TOPIC_ASK = "지금 설명은 {topic}보다는 다른 얘기 같아. {topic}에 대해 아는 대로 다시 설명해볼래?"
 
 # 주제를 처음 여는 질문. 템플릿은 문장과 **그 질문이 요구하는 차원**을 함께 들고 있다 —
@@ -116,11 +111,6 @@ def connection_quote(evidence: Mapping[str, str] | None) -> str:
     return ((evidence or {}).get("connection") or "").strip()
 
 
-def follow_up_question(topic: str, dim: str, quote: str | None) -> str:
-    lead = f'방금 "{quote}"라고 했는데,' if quote else f"{topic} 얘기를 조금 더 해보자."
-    return f"{lead} {FOLLOW_UP_ASK[dim]}"
-
-
 def recall_question(topic: str, template: str = DEFAULT_RECALL_TEMPLATE,
                     *, lead: str = "") -> tuple[str, tuple[str, ...]]:
     """주제를 여는 질문 문장 + 그 질문이 요구하는 차원.
@@ -148,30 +138,39 @@ def decide(
     *,
     skipped: bool = False,
     on_topic: bool = True,
-    followups: int = 0,
+    ladder_step: int = 0,
     topic: str = "",
     next_topic: str | None = None,
     evidence: Mapping[str, str] | None = None,
     explanation: str = "",
+    last_dim: str | None = None,
+    assisted: bool = False,
 ) -> TurnResult:
-    """LLM은 관찰만, 판정과 질문은 여기서. verdict=태도, passed=통과, stay_on_topic=꼬리질문 여부."""
+    """LLM은 관찰만, 판정은 여기서. verdict=태도, passed=통과, next_step=사다리 다음 칸.
+
+    미달이면 반드시 다음 칸으로 내려간다(제자리 없음). 그 칸의 **문장**은 여기서 쓰지 않고
+    followup.build_question이 쓴다 — 자료 발췌와 LLM 호출이 필요해서다. 다만 다음 주제로
+    넘어가는 질문과 "딴 얘기를 했다"는 되물음은 템플릿이라 여기서 그대로 넣는다.
+    """
     next_q, next_dims = next_topic_question(next_topic)
-    if skipped:
+    if skipped and ladder_step >= MAX_FOLLOWUPS:
         return TurnResult(verdict="skip", passed=False, next_question=next_q,
                           next_required_dims=list(next_dims), rule_version=rule_version)
     # 다른 개념을 설명했으면 점수는 이 토픽의 이해가 아니다 — 0으로 본다.
     eff = {d: (scores.get(d, 0) if on_topic else 0) for d in DIMS}
-    passed = is_passed(rule_version, eff, dims)
-    verdict = "partial" if hedged else "explained"
-    if not passed and followups < MAX_FOLLOWUPS:
-        if on_topic:
-            quote = verified_quote(evidence, eff, explanation)
-            q = follow_up_question(topic, weakest_dim(rule_version, eff, dims), quote)
-        else:
-            q = OFF_TOPIC_ASK.format(topic=topic)
-        # 꼬리질문은 같은 주제를 더 파는 것이라 요구 차원은 그대로다.
-        return TurnResult(verdict=verdict, stay_on_topic=True, passed=False, next_question=q,
-                          next_required_dims=list(required_dims(dims)), rule_version=rule_version)
-    return TurnResult(verdict=verdict, passed=passed, weak=weak_dims(rule_version, eff, dims),
+    passed = False if skipped else is_passed(rule_version, eff, dims)
+    verdict = "skip" if skipped else ("partial" if hedged else "explained")
+    weak = weak_dims(rule_version, eff, dims)
+    if not passed:
+        step = followup.next_step(ladder_step, skipped=skipped)
+        if step is not None:
+            return TurnResult(
+                verdict=verdict, passed=False, next_step=step,
+                next_dim=followup.pick_dim(weak or scope_dims(rule_version, dims), last_dim),
+                # 딴 얘기일 때만 질문이 여기서 정해진다(자료·LLM이 필요 없는 템플릿).
+                next_question=None if on_topic else OFF_TOPIC_ASK.format(topic=topic),
+                weak=weak, next_required_dims=list(required_dims(dims)),
+                rule_version=rule_version)
+    return TurnResult(verdict=verdict, passed=passed, weak=weak, assisted=assisted and passed,
                       next_question=next_q, next_required_dims=list(next_dims),
                       rule_version=rule_version)

@@ -20,7 +20,9 @@ from rank_bm25 import BM25Okapi
 from app.core import catalog, telemetry
 from app.core.paths import CHROMA_DIR, PROJECT_ROOT
 from app.domain import rubric
-from app.rag.prompts import DOC_QA_PROMPT, TURN_PROMPT, format_doc_chat_history
+from app.rag.prompts import (
+    DOC_QA_PROMPT, FOLLOWUP_WRITE_PROMPT, TURN_PROMPT, format_doc_chat_history,
+)
 from app.schemas.rag import RubricObservation, RubricResult, TurnResult
 
 load_dotenv()
@@ -39,13 +41,13 @@ DIMS = rubric.DIMS
 PASS_DEPTH = rubric.PASS_DEPTH
 MAX_FOLLOWUPS = rubric.MAX_FOLLOWUPS
 RULE_VERSION = rubric.DEFAULT_RULE_VERSION  # 제품 기본 = 2 (요구 차원 모두 2점)
-follow_up_question = rubric.follow_up_question
 next_topic_question = rubric.next_topic_question
 recall_question = rubric.recall_question
 
 
-def decide(r: RubricResult, followups: int, topic: str, next_topic: str | None,
-           explanation: str = "", required_dims=None, rule_version: int = rubric.DEFAULT_RULE_VERSION):
+def decide(r: RubricResult, ladder_step: int, topic: str, next_topic: str | None,
+           explanation: str = "", required_dims=None, rule_version: int = rubric.DEFAULT_RULE_VERSION,
+           *, skipped: bool = False, last_dim: str | None = None, assisted: bool = False):
     """judge 관찰값 → 판정. 규칙 자체는 domain.rubric.decide가 가진다.
 
     요구 차원이 이미 붙은 관찰(RubricObservation)을 그대로 받을 수 있다 — 저장된
@@ -54,8 +56,9 @@ def decide(r: RubricResult, followups: int, topic: str, next_topic: str | None,
     obs = r if isinstance(r, RubricObservation) else RubricObservation.of(r, required_dims)
     return rubric.decide(
         rule_version, obs.scores(), obs.required_dims, obs.hedged,
-        skipped=obs.skipped, on_topic=obs.on_topic, followups=followups,
+        skipped=obs.skipped or skipped, on_topic=obs.on_topic, ladder_step=ladder_step,
         topic=topic, next_topic=next_topic, evidence=obs.evidence(), explanation=explanation,
+        last_dim=last_dim, assisted=assisted,
     )
 
 
@@ -77,12 +80,12 @@ def observe_turn(llm, topic, message, conversation, explanation=None,
     return RubricObservation.of(judge.invoke(messages), required_dims)
 
 
-def study_turn(llm, topic, next_topic, message, conversation, explanation=None, followups=0,
+def study_turn(llm, topic, next_topic, message, conversation, explanation=None, ladder_step=0,
                required_dims=None, rule_version: int = rubric.DEFAULT_RULE_VERSION) -> TurnResult:
     """관찰 + 판정을 한 번에 — 저장이 필요 없는 호출부(평가 스크립트 등)용."""
     explanation = explanation or message
     obs = observe_turn(llm, topic, message, conversation, explanation, required_dims)
-    return decide(obs, followups, topic, next_topic, explanation, rule_version=rule_version)
+    return decide(obs, ladder_step, topic, next_topic, explanation, rule_version=rule_version)
 
 
 @lru_cache(maxsize=1)
@@ -251,6 +254,61 @@ def search_source_paths(user_id: int, query: str, k: int = TOP_K) -> list[str]:
     if revision is None:
         return []
     return _extract_sources(revision.vectorstore.similarity_search(query, k=k))
+
+
+def search_excerpt(user_id: int, query: str) -> tuple[str, str]:
+    """그 사용자의 자료에서 이 주제에 가장 가까운 한 대목과 그 출처. 없으면 ("", "").
+
+    2칸의 힌트와 3칸의 발췌는 둘 다 **학습자가 올린 자료**에서만 나온다. 모델이 아는 지식을
+    힌트로 쓰면 검증하지 않은 사실을 알려주는 것이고, 그건 이 제품이 하지 않는 일이다.
+    """
+    from app.core import index  # 순환 import 방지
+
+    revision = index.open_active(user_id, build_embeddings())
+    if revision is None:
+        return "", ""
+    hits = revision.vectorstore.similarity_search_with_relevance_scores(query, k=1)
+    if not hits or hits[0][1] <= RELEVANCE_THRESHOLD:
+        return "", ""   # 가까운 대목이 없으면 지어내지 않는다 — 없다고 말하고 🌱로 남긴다
+    doc = hits[0][0]
+    return _one_sentence(doc.page_content), (doc.metadata or {}).get("source_path", "자료")
+
+
+EXCERPT_MAX = 160
+
+
+def _one_sentence(text: str) -> str:
+    """발췌는 한 문장까지 — 자료를 통째로 읽어주면 인출이 아니라 받아쓰기가 된다."""
+    flat = " ".join((text or "").split())
+    for end in ("다. ", "다.\n", "? ", "! "):
+        head, sep, _ = flat.partition(end)
+        if sep and len(head) + len(sep) <= EXCERPT_MAX:
+            return (head + sep).strip()
+    return flat[:EXCERPT_MAX].rstrip() + ("…" if len(flat) > EXCERPT_MAX else "")
+
+
+FOLLOWUP_TIMEOUT = float(os.getenv("FOLLOWUP_TIMEOUT", "2.0"))
+
+
+def make_followup_writer(llm):
+    """followup.build_question에 넘길 "문장 한 개 써주는 함수". 실패·지연은 호출부에서 템플릿으로.
+
+    판정 호출에 합치지 않고 따로 부른다: 질문을 쓸지 말지가 판정 결과에 달려 있어 합치면
+    넘어가는 턴에서도 쓰이지 않을 문장을 매번 만들게 되고, 무엇보다 같은 호출에서 채점까지
+    시키면 채점이 흔들린다(판정 프롬프트는 52건 사람 라벨로 맞춰 둔 것이라 건드리지 않는다).
+    """
+    writer = apply_fallback(llm)
+
+    def write(*, step, dim, quote, hint, topic, learner_words, asked):
+        messages = FOLLOWUP_WRITE_PROMPT.invoke({
+            "topic": topic, "step": step, "dim": dim, "hint": hint or "(없음)",
+            "learner_words": learner_words, "asked": "\n".join(asked) or "(없음)",
+        }).to_messages()
+        reply = writer.invoke(messages, config={"timeout": FOLLOWUP_TIMEOUT})
+        text = getattr(reply, "content", reply)
+        return text if isinstance(text, str) else ""
+
+    return write
 
 
 def _provider() -> str:
