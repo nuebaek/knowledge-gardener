@@ -54,7 +54,7 @@ def test_step_two_hint_comes_from_the_materials_or_the_learners_own_words():
 
     from_learner, _ = f.build_question(f.HINT_STEP, "mechanism", quote="관계성을 계산",
                                        learner_words=LEARNER, topic="셀프 어텐션")
-    assert '네가 "관계성을 계산"라고 한 데서' in from_learner
+    assert '네가 "관계성을 계산"이라고 한 데서' in from_learner
 
     bare, _ = f.build_question(f.HINT_STEP, "mechanism", learner_words=LEARNER, topic="셀프 어텐션")
     assert bare == f.FRAMES["mechanism"]["narrow"]   # 둘 다 없으면 힌트 없이 간다
@@ -171,3 +171,15 @@ def test_a_closing_line_without_a_quote_does_not_say_good_for_nothing():
     line = f.feedback_line("", ["definition", "mechanism"])
     assert line.startswith("일단 여기까지 하자")
     assert "그게 정확히 뭔지" in line and "왜 그렇게 되는지" in line
+
+
+def test_the_particle_follows_the_quoted_word():
+    """"계산라고"처럼 깨진 한국어가 매 턴 돌아오지 않게 — 받침을 보고 조사를 고른다."""
+    probe, _ = f.build_question(f.PROBE_STEP, "mechanism", quote="관계성을 계산",
+                                learner_words=LEARNER, topic="셀프 어텐션")
+    assert '"관계성을 계산"이라고 했는데' in probe
+    vowel, _ = f.build_question(f.PROBE_STEP, "mechanism", quote="회전 방식이야",
+                                learner_words="RoPE는 회전 방식이야", topic="RoPE")
+    assert '"회전 방식이야"라고 했는데' in vowel
+    assert f.acknowledge("q, k, v 행렬이 생성된다").endswith('생성된다"였어. ')
+    assert f.acknowledge("토큰 간 관계성을 계산").endswith('계산"이었어. ')

@@ -123,11 +123,15 @@ def recall_question(topic: str, template: str = DEFAULT_RECALL_TEMPLATE,
     return (f"{lead} {text}" if lead else text), dims
 
 
-def next_topic_question(topic: str | None) -> tuple[str | None, tuple[str, ...]]:
-    """다음 주제로 넘어가는 질문. 그 주제의 첫 질문이므로 요구 차원도 같이 돌려준다."""
+def next_topic_question(topic: str | None, *,
+                        lead: str = NEXT_TOPIC_LEAD) -> tuple[str | None, tuple[str, ...]]:
+    """다음 주제로 넘어가는 질문. 그 주제의 첫 질문이므로 요구 차원도 같이 돌려준다.
+
+    앞에 한 줄 피드백이 붙을 때는 lead를 비운다 — "좋아"가 두 번 나온다.
+    """
     if not topic:
         return None, ()
-    return recall_question(topic, lead=NEXT_TOPIC_LEAD)
+    return recall_question(topic, lead=lead)
 
 
 def decide(
@@ -154,7 +158,10 @@ def decide(
     """
     next_q, next_dims = next_topic_question(next_topic)
     if skipped and ladder_step >= MAX_FOLLOWUPS:
+        # 아무것도 관찰되지 않았으니 요구한 것 전부가 빠진 것이다. 비워 두면 넘어갈 때의
+        # 한 줄이 "물어본 건 다 나왔어"가 돼버린다.
         return TurnResult(verdict="skip", passed=False, next_question=next_q,
+                          weak=list(required_dims(dims)),
                           next_required_dims=list(next_dims), rule_version=rule_version)
     # 다른 개념을 설명했으면 점수는 이 토픽의 이해가 아니다 — 0으로 본다.
     eff = {d: (scores.get(d, 0) if on_topic else 0) for d in DIMS}

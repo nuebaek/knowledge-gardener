@@ -155,7 +155,9 @@ def make_study_node(judge_llm, gen_llm, search_sources, search_excerpt=None):
     def _move_on(state, topic, next_topic, wording, *, outcome, weak=None, lead=""):
         """이 주제를 닫고 다음으로. 넘어갈 때는 늘 한 줄 피드백이 먼저 붙는다."""
         new_state = apply_verdict(state, topic, outcome, wording, weak=weak)
-        next_q, next_dims = rubric.next_topic_question(next_topic)
+        # 피드백 한 줄이 앞에 붙으면 질문 쪽 리드("좋아.")는 뗀다 — 아니면 두 번 나온다
+        next_q, next_dims = rubric.next_topic_question(next_topic, lead="" if lead else
+                                                       rubric.NEXT_TOPIC_LEAD)
         out = {
             "pending": new_state["pending"], "answered": new_state["answered"],
             "seedlings": new_state["seedlings"], "current_explanation": "",
@@ -204,7 +206,9 @@ def make_study_node(judge_llm, gen_llm, search_sources, search_excerpt=None):
             if text is None:
                 return _move_on(state, current_topic, next_topic,
                                 prior_explanation or last_user_msg, outcome="partial",
-                                weak=asked_dims, lead=followup.NO_MATERIAL_MESSAGE)
+                                weak=asked_dims,
+                                lead=f"{followup.feedback_line('', asked_dims)} "
+                                     f"{followup.NO_MATERIAL_MESSAGE}")
             return {"ladder_step": next_q_step, "asked_dim": dim, "empty_nudges": 0,
                     "asked_questions": asked + [text], "messages": [AIMessage(text)]}
 
@@ -272,7 +276,8 @@ def make_study_node(judge_llm, gen_llm, search_sources, search_excerpt=None):
                                 next_question=None, question_source="none")
                 return _move_on(state, current_topic, next_topic, full_explanation,
                                 outcome="partial", weak=result.weak,
-                                lead=followup.NO_MATERIAL_MESSAGE)
+                                lead=f"{followup.feedback_line(quote or '', result.weak)} "
+                                     f"{followup.NO_MATERIAL_MESSAGE}")
             if meta:
                 text = followup.acknowledge(quote or "") + text
             attempts.finish(attempt_id, observation=observation, result=result,
@@ -285,10 +290,11 @@ def make_study_node(judge_llm, gen_llm, search_sources, search_excerpt=None):
 
         # 넘어간다 — 맞은 것(인용)과 빠진 것을 한 줄로 말하고 다음 주제 질문을 같은 메시지에.
         lead = followup.feedback_line(quote or "", result.weak, assisted=result.assisted)
+        out = _move_on(state, current_topic, next_topic, full_explanation,
+                       outcome=result.outcome, weak=result.weak, lead=lead)
         attempts.finish(attempt_id, observation=observation, result=result,
-                        question_source="template")
-        return _move_on(state, current_topic, next_topic, full_explanation,
-                        outcome=result.outcome, weak=result.weak, lead=lead)
+                        next_question=out["messages"][0].content, question_source="template")
+        return out
 
     def finalize_node(state: StudySessionState):
         enriched_seedlings = []

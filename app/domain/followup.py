@@ -51,7 +51,7 @@ MOVE_ON = None      # next_step 자리의 "이 주제는 끝"
 QUESTION_MIN = 8
 QUESTION_MAX = 160
 DUP_THRESHOLD = 0.6   # 정규화 3-gram 자카드 — 이 이상이면 "같은 질문"으로 본다
-HINT_MAX = 60         # 2칸 힌트로 보여줄 발췌 길이 상한(전문은 3칸에서 보여준다)
+HINT_MAX = 24         # 2칸 힌트로 보여줄 발췌 길이 상한. 짧아야 3칸이 보여줄 게 남는다
 
 # 차원별 질문 틀. probe=열린 질문(1칸), narrow=조각 하나만 묻는 좁힌 질문(2칸),
 # nudge=내용 없는 답에 다시 청할 때의 짧은 한마디. LLM 문장이 검사를 통과하지 못하면
@@ -97,7 +97,7 @@ NO_MATERIAL_MESSAGE = (
     "이건 네가 올린 자료에도 없네. 내가 지어내서 알려주진 않을게 — 🌱로 남겨두고 "
     "자료를 보충한 다음에 다시 물어볼게."
 )
-ACK_WITH_QUOTE = '아, 맞다 — 네가 말한 건 "{quote}"였어. '
+ACK_WITH_QUOTE = '아, 맞다 — 네가 말한 건 "{quote}"{particle}. '
 ACK_PLAIN = "아, 맞다. 내가 놓쳤네. "
 EMPTY_NUDGE = "아직 설명이 안 나왔어 — 한 문장이라도 좋아. {nudge}"
 MAX_EMPTY_NUDGES = 2  # 이보다 더 보채지 않고 한 칸 내려간다
@@ -136,6 +136,19 @@ SCAFFOLD_TEXT = " ".join((
     "뭐가 뭐를 뭐야 뭔지 뭘로 어째 왜냐 그래서 그러면 아니면 혹은 또는 그리고 그러니",
     "쪽이 쪽을 쪽은 둘을 둘이 둘 사이 셋을 결과 결과로 값 값이 값을 이름 종류 차례 순서",
 ))
+
+def has_final_consonant(word: str) -> bool:
+    """마지막 글자에 받침이 있나. 한글 음절이 아니면 없는 것으로 본다("RoPE"라고)."""
+    last = (word or "").strip().strip("\"'“”‘’…").strip()
+    if not last or not ("가" <= last[-1] <= "힣"):
+        return False
+    return (ord(last[-1]) - 0xAC00) % 28 != 0
+
+
+def particle(word: str, with_final: str, without: str) -> str:
+    """받침에 따라 조사를 고른다 — "계산라고"처럼 깨진 한국어가 매 턴 돌아오지 않게."""
+    return with_final if has_final_consonant(word) else without
+
 
 def _normalize(text: str) -> str:
     return re.sub(r"[^0-9a-z가-힣]", "", (text or "").lower())
@@ -220,16 +233,24 @@ def pick_dim(weak: Iterable[str], last_dim: str | None = None) -> str:
 def hint_lead(excerpt: str = "", quote: str = "") -> str:
     """2칸의 힌트. 자료 발췌가 있으면 그것, 없으면 학습자 자신의 말. 모델 지식은 쓰지 않는다."""
     if excerpt:
-        short = excerpt if len(excerpt) <= HINT_MAX else excerpt[:HINT_MAX].rstrip() + "…"
-        return f'자료에는 "{short}"라고 적혀 있어. '
+        head = _head(excerpt)
+        return f'자료에는 "{head}"{particle(head, "이라고", "라고")} 적혀 있어. '
     if quote:
-        return f'네가 "{quote}"라고 한 데서 이어가 보자. '
+        return f'네가 "{quote}"{particle(quote, "이라고", "라고")} 한 데서 이어가 보자. '
     return ""
+
+
+def _head(excerpt: str) -> str:
+    """발췌의 앞부분만. 낱말 중간에서 자르지 않는다."""
+    if len(excerpt) <= HINT_MAX:
+        return excerpt
+    cut = excerpt[:HINT_MAX]
+    return (cut[:cut.rfind(" ")] if " " in cut else cut).rstrip() + "…"
 
 
 def hint_source_text(excerpt: str = "", quote: str = "") -> str:
     """2칸에서 새 용어로 쓰는 게 허용되는 출처 — 힌트에 실제로 들어간 말뿐."""
-    return excerpt or quote or ""
+    return _head(excerpt) if excerpt else (quote or "")
 
 
 def assertion_question(excerpt: str, source: str) -> str:
@@ -241,7 +262,9 @@ def empty_nudge(dim: str) -> str:
 
 
 def acknowledge(quote: str = "") -> str:
-    return ACK_WITH_QUOTE.format(quote=quote) if quote else ACK_PLAIN
+    if not quote:
+        return ACK_PLAIN
+    return ACK_WITH_QUOTE.format(quote=quote, particle=particle(quote, "이었어", "였어"))
 
 
 def build_question(step: int, dim: str, *, quote: str = "", excerpt: str = "", source: str = "",
@@ -254,7 +277,7 @@ def build_question(step: int, dim: str, *, quote: str = "", excerpt: str = "", s
     if step >= ASSERT_STEP:
         return assertion_question(excerpt, source), "template"
 
-    lead = f'방금 "{quote}"라고 했는데, ' if quote else ""
+    lead = f'방금 "{quote}"{particle(quote, "이라고", "라고")} 했는데, ' if quote else ""
     if step == HINT_STEP:
         lead = hint_lead(excerpt, quote)
         fallback = f'{lead}{FRAMES[dim]["narrow"]}'

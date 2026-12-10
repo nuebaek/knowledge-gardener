@@ -140,7 +140,9 @@ def test_study_node_asks_finalize_confirmation_on_last_topic():
     out = study_node(state)
 
     assert out["pending"] == []
-    assert out["seedlings"] == [{"topic": "레이어 캐시", "user_wording": "모르겠어"}]
+    # 아무것도 관찰되지 않은 포기 — 요구한 것 전부가 "빠진 것"으로 남아야 복습이 집어낸다
+    assert out["seedlings"] == [{"topic": "레이어 캐시", "user_wording": "모르겠어",
+                                 "weak": ["definition", "mechanism"]}]
     assert out["awaiting_finalize"] is True
     assert out["messages"][0].content.endswith(FINALIZE_CONFIRM_MESSAGE)
     assert is_complete(out) is True
