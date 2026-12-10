@@ -214,7 +214,10 @@ def make_study_node(judge_llm, gen_llm, search_sources, search_excerpt=None):
 
         # "방금 설명했잖아" — 새 설명이 아니다. 누적된 답을 다시 판정하고, 그 말을 기록에
         # 섞지 않는다. 사용자에게는 먼저 인정하고 나서 **다른** 질문으로 넘어간다.
+        # 같은 말에 새 설명이 붙어 있으면("아까 말했잖아, q랑 k를 내적해서…") 그건 답이다 —
+        # 메타로 처리하면 그 설명이 채점도 저장도 되지 않고 사라진다. 짚은 것만 인정한다.
         meta = reaction == "meta"
+        ack = meta or followup.mentions_earlier(last_user_msg)
         if meta and prior_explanation:
             full_explanation, judge_message = prior_explanation, prior_explanation
         elif prior_explanation:
@@ -278,7 +281,7 @@ def make_study_node(judge_llm, gen_llm, search_sources, search_excerpt=None):
                                 outcome="partial", weak=result.weak,
                                 lead=f"{followup.feedback_line(quote or '', result.weak)} "
                                      f"{followup.NO_MATERIAL_MESSAGE}")
-            if meta:
+            if ack:
                 text = followup.acknowledge(quote or "") + text
             attempts.finish(attempt_id, observation=observation, result=result,
                             next_question=text, question_source=written_by,

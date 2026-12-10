@@ -111,7 +111,10 @@ META_MARKERS = ("설명했", "설명 했", "설명한거", "설명한 거", "말
                 "방금 말", "아까 말", "했잖아", "했는데 방금", "말한건", "말한 건")
 # 포기 신호. 내용을 담은 긴 문장은 제외한다(그건 그냥 답이고 judge의 hedged가 잡는다).
 GIVE_UP_MARKERS = ("몰라", "모르겠", "모름", "기억 안", "기억안", "패스", "넘어가", "스킵")
-GIVE_UP_MAX_LEN = 15
+# 표지를 떼고 남은 말이 이보다 길면 내용이 있는 것이다 — 메타·포기 신호가 아니라 답이다.
+# "아까 말했잖아, q랑 k를 내적해서 점수를 내고…"는 앞머리만 메타고 뒤가 전부 새 설명이다.
+NO_CONTENT_MAX_LEN = 15
+GIVE_UP_MAX_LEN = NO_CONTENT_MAX_LEN
 
 # 질문에 늘 써도 되는 말 — 질문을 만드는 데 필요한 말이고 답을 알려주지 않는다. 차원별
 # 질문 틀의 문장들도 같이 넣는다(템플릿이 통과하지 못하는 검사기는 쓸 수 없다).
@@ -176,10 +179,21 @@ def is_repeat(text: str, asked: Iterable[str]) -> bool:
 _TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9_+./-]*|[0-9]+|[가-힣]+")
 
 
+def word_prefixes(text: str) -> set[str]:
+    """허용된 말들의 **어절 앞 두 글자** 집합.
+
+    이어 붙인 문자열에서 부분 문자열을 찾으면 어절 경계를 넘어 우연히 맞는다 — "각 도형"의
+    "각"과 "도형"이 붙어 "각도"가 되는 식으로, 학습자가 쓰지도 않은 용어가 통과한다.
+    집합으로 비교하면 그 길이 막힌다.
+    """
+    return {w[:2] for w in _TOKEN.findall((text or "").lower()) if len(w) >= 2}
+
+
 def _reveals_new_term(text: str, allowed: str) -> str | None:
     """학습자도 자료도 쓰지 않은 용어를 돌려준다(없으면 None) — 그게 '답 노출'이다."""
-    pool = _normalize(f"{allowed} {SCAFFOLD_TEXT}")
-    lower = f"{allowed} {SCAFFOLD_TEXT}".lower()
+    allowed_all = f"{allowed} {SCAFFOLD_TEXT}"
+    prefixes = word_prefixes(allowed_all)
+    lower = allowed_all.lower()
     for token in _TOKEN.findall(text or ""):
         if len(token) < 2:
             continue
@@ -187,7 +201,7 @@ def _reveals_new_term(text: str, allowed: str) -> str | None:
             if token.lower() in lower:
                 continue
             return token
-        if token[:2] in pool:   # 조사·어미는 떨어져 나가도 앞 두 글자는 남는다
+        if token[:2] in prefixes:   # 조사·어미는 떨어져 나가도 앞 두 글자는 남는다
             continue
         return token
     return None
@@ -267,6 +281,42 @@ def acknowledge(quote: str = "") -> str:
     return ACK_WITH_QUOTE.format(quote=quote, particle=particle(quote, "이었어", "였어"))
 
 
+def _template(step: int, dim: str, *, quote: str = "", excerpt: str = "", source: str = "",
+              topic: str = "") -> str:
+    """그 칸·그 차원의 고정 문장. 보여줄 게 없으면 빈 문자열."""
+    if step >= ASSERT_STEP:
+        return assertion_question(excerpt, source) if excerpt else ""
+    if step == HINT_STEP:
+        return f'{hint_lead(excerpt, quote)}{FRAMES[dim]["narrow"]}'
+    lead = f'방금 "{quote}"{particle(quote, "이라고", "라고")} 했는데, ' if quote else ""
+    return (f'{lead}{FRAMES[dim]["probe"]}' if lead
+            else f"{topic} 얘기를 조금 더 해보자. {FRAMES[dim]['probe']}")
+
+
+def fallback_question(step: int, dim: str, *, asked: Iterable[str] = (), **kw) -> str:
+    """템플릿도 LLM 문장과 같은 되묻기 검사를 받는다.
+
+    검사를 받지 않으면 "LLM이 되묻는 문장을 써서 탈락 → 템플릿이 또 되묻는 문장" 이
+    되어 사용자에게는 결국 같은 질문이 간다. 걸리면 같은 칸 다른 차원 → 다음 칸
+    순서로 피하고, 그래도 다 걸리면 첫 문장을 쓴다(더 나은 수가 없다).
+    """
+    asked = list(asked or ())
+    other = pick_dim(DIM_ORDER, dim)
+    tries = [(step, dim), (step, other)]
+    nxt = next_step(step)
+    if nxt is not None:
+        tries += [(nxt, dim), (nxt, other)]
+    first = ""
+    for s, d in tries:
+        text = _template(s, d, **kw)
+        if not text:
+            continue
+        first = first or text
+        if not is_repeat(text, asked):
+            return text
+    return first
+
+
 def build_question(step: int, dim: str, *, quote: str = "", excerpt: str = "", source: str = "",
                    learner_words: str = "", topic: str = "", asked: Iterable[str] = (),
                    write=None) -> tuple[str, str]:
@@ -277,14 +327,9 @@ def build_question(step: int, dim: str, *, quote: str = "", excerpt: str = "", s
     if step >= ASSERT_STEP:
         return assertion_question(excerpt, source), "template"
 
-    lead = f'방금 "{quote}"{particle(quote, "이라고", "라고")} 했는데, ' if quote else ""
-    if step == HINT_STEP:
-        lead = hint_lead(excerpt, quote)
-        fallback = f'{lead}{FRAMES[dim]["narrow"]}'
-        allowed_extra = hint_source_text(excerpt, quote)
-    else:
-        fallback = f'{lead}{FRAMES[dim]["probe"]}' if lead else f"{topic} 얘기를 조금 더 해보자. {FRAMES[dim]['probe']}"
-        allowed_extra = ""
+    allowed_extra = hint_source_text(excerpt, quote) if step == HINT_STEP else ""
+    fallback = fallback_question(step, dim, asked=asked, quote=quote, excerpt=excerpt,
+                                 source=source, topic=topic)
 
     if write is None:
         return fallback, "template"
@@ -308,7 +353,8 @@ def feedback_line(quote: str = "", weak: Iterable[str] = (), *, assisted: bool =
         head = "좋아"
     else:
         head = "일단 여기까지 하자"   # 인용할 것도 없는데 "좋아"라고 하면 빈말이 된다
-    parts = [f'{head} — "{quote}"까지는 정확해.' if quote else f"{head}."]
+    # 판정은 깊이를 보지 평가하지 않는다 — "정확해"라고 하면 틀린 설명을 칭찬하게 된다
+    parts = [f'{head} — "{quote}"까지는 나왔어.' if quote else f"{head}."]
     if missing:
         parts.append(f"{', '.join(missing)}는 아직 안 나왔어.")
     elif not assisted:
@@ -318,13 +364,34 @@ def feedback_line(quote: str = "", weak: Iterable[str] = (), *, assisted: bool =
     return " ".join(parts)
 
 
+def _without(text: str, markers) -> int:
+    """표지를 다 떼고 남은 글자 수. 남은 게 많으면 그건 표지가 아니라 답의 앞머리다."""
+    rest = text
+    for marker in markers:
+        rest = rest.replace(marker, "")
+    return len(re.sub(r"[\s.!~?,·…]+", "", rest))
+
+
+def mentions_earlier(text: str) -> bool:
+    """"아까 말했잖아"처럼 이미 말했다고 짚는 발화인가 — 내용이 있든 없든.
+
+    내용이 있으면 답으로 처리하지만, 짚은 것 자체는 인정해줘야 한다(인사말만 앞에 붙는다).
+    """
+    return any(m in (text or "") for m in META_MARKERS)
+
+
 def classify_reply(text: str) -> str:
-    """"" (보통 답) · empty(내용 0) · meta("설명했잖아") · give_up("몰라"). 판정 LLM 앞에서 돈다."""
+    """"" (보통 답) · empty(내용 0) · meta("설명했잖아") · give_up("몰라"). 판정 LLM 앞에서 돈다.
+
+    메타·포기로 보는 것은 **표지를 떼면 남는 말이 거의 없을 때**뿐이다. "아까 말했잖아,
+    q랑 k를 내적해서…"를 메타로 처리하면 뒤에 붙은 새 설명이 채점도 저장도 되지 않고
+    사라진다 — 사용자가 두 번째로 공들여 쓴 말이 통째로 버려지는 것이라 가장 나쁘다.
+    """
     raw = (text or "").strip()
     stripped = re.sub(r"[\s.!~?,·…]+", "", raw)
     if not stripped or stripped.lower() in EMPTY_REPLIES:
         return "empty"
-    if any(m in raw for m in META_MARKERS):
+    if mentions_earlier(raw) and _without(raw, META_MARKERS) <= NO_CONTENT_MAX_LEN:
         return "meta"
     if len(stripped) <= GIVE_UP_MAX_LEN and any(m in raw for m in GIVE_UP_MARKERS):
         return "give_up"

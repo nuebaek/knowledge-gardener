@@ -72,3 +72,15 @@ def test_learner_said_collects_every_explanation_in_this_session():
              "current_explanation": "지금 쓰는 중"}
     said = learner_said(state)
     assert "에이 설명" in said and "비 설명" in said and "지금 쓰는 중" in said
+
+
+def test_a_concept_name_that_ends_like_a_predicate_syllable_survives():
+    """"게임"의 "임"은 서술어가 아니다 — 한 음절 어미로 개념 이름을 버리면 안 된다."""
+    assert clean_topics(["데이터프레임", "게임", "키 프레임"]) == ["데이터프레임", "게임", "키 프레임"]
+    assert clean_topics(["Rope에 대해 배웠어"]) == ["Rope"]
+    assert clean_topics(["그건 회전이야"]) == []
+
+
+def test_overlap_counts_whole_words_not_prefixes_across_a_space():
+    from app.domain.topics import _overlap
+    assert _overlap("각도", "각 도형을 본다") == 0.0

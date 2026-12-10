@@ -1,7 +1,9 @@
+import contextvars
 import functools
 import logging
 import os
 import re
+import threading
 import time
 from functools import lru_cache
 
@@ -290,21 +292,52 @@ def _one_sentence(text: str) -> str:
 FOLLOWUP_TIMEOUT = float(os.getenv("FOLLOWUP_TIMEOUT", "2.0"))
 
 
+def call_with_deadline(fn, seconds: float):
+    """fn()을 seconds 안에 못 받으면 TimeoutError. 포기한 호출은 daemon 스레드에 남겨 둔다.
+
+    RunnableConfig에는 timeout 키가 없다(tags·metadata·callbacks·run_name·max_concurrency·
+    recursion_limit·configurable·run_id뿐) — config로 넘기면 조용히 무시된다. 모델마다
+    시간 제한을 넣는 방법이 다르고 테스트의 가짜 모델에는 아예 없으니, 호출 쪽에서 센다.
+    """
+    box: dict = {}
+
+    def run():
+        try:
+            box["value"] = fn()
+        except BaseException as exc:  # noqa: BLE001 — 그대로 호출부로 올린다
+            box["error"] = exc
+
+    worker = threading.Thread(target=run, daemon=True, name="followup-writer")
+    worker.start()
+    worker.join(seconds)
+    if worker.is_alive():
+        raise TimeoutError(f"{seconds}초 안에 응답이 없다")
+    if "error" in box:
+        raise box["error"]
+    return box.get("value")
+
+
 def make_followup_writer(llm):
     """followup.build_question에 넘길 "문장 한 개 써주는 함수". 실패·지연은 호출부에서 템플릿으로.
 
     판정 호출에 합치지 않고 따로 부른다: 질문을 쓸지 말지가 판정 결과에 달려 있어 합치면
     넘어가는 턴에서도 쓰이지 않을 문장을 매번 만들게 되고, 무엇보다 같은 호출에서 채점까지
     시키면 채점이 흔들린다(판정 프롬프트는 52건 사람 라벨로 맞춰 둔 것이라 건드리지 않는다).
+
+    **모델 폴백을 달지 않는다**(fallback=[]). 이 호출의 폴백은 템플릿이기 때문이다. 폴백
+    모델을 달면 주 모델이 느릴 때 평균 70초짜리 길로 들어가, 2초면 끝났어야 할 되묻기 턴이
+    그만큼 멈춘다 — 사용자에게는 템플릿 질문 하나가 1분 넘게 기다리는 것보다 낫다.
+    계측은 그대로 둔다(apply_fallback을 통과하는 호출만 관측에 남는다).
+    추론은 꺼진 모델을 받는다(graph가 fast_llm을 넘긴다) — 문장 한 줄에 추론은 낭비다.
     """
-    writer = apply_fallback(llm)
+    writer = apply_fallback(llm, fallback=[])
 
     def write(*, step, dim, quote, hint, topic, learner_words, asked):
         messages = FOLLOWUP_WRITE_PROMPT.invoke({
             "topic": topic, "step": step, "dim": dim, "hint": hint or "(없음)",
             "learner_words": learner_words, "asked": "\n".join(asked) or "(없음)",
         }).to_messages()
-        reply = writer.invoke(messages, config={"timeout": FOLLOWUP_TIMEOUT})
+        reply = call_with_deadline(lambda: writer.invoke(messages), FOLLOWUP_TIMEOUT)
         text = getattr(reply, "content", reply)
         return text if isinstance(text, str) else ""
 

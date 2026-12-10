@@ -27,8 +27,10 @@ def _obs(depth=(0, 0, 0, 0), skipped=False, hedged=False, evidence=("", "", "", 
 class _Judge:
     def __init__(self, observations):
         self.queue = list(observations)
+        self.seen = []          # 판정에 실제로 넘어간 설명 — 내용이 버려지지 않았는지 본다
 
     def invoke(self, messages):
+        self.seen.append(" ".join(getattr(m, "content", str(m)) for m in messages))
         return self.queue.pop(0) if len(self.queue) > 1 else self.queue[0]
 
 
@@ -50,9 +52,11 @@ class Dialogue:
     """한 스레드를 턴 단위로 돌리고 봇 발화를 모은다."""
 
     def __init__(self, topics, observations, *, excerpt=("", ""), writer=None):
-        node, *_ = make_study_node(_LLM(observations, writer), _LLM(observations, writer),
+        llm = _LLM(observations, writer)
+        node, *_ = make_study_node(llm, llm,
                                    search_sources=lambda t: [], search_excerpt=lambda t: excerpt)
         self.node = node
+        self.judged = llm._judge.seen
         first, dims = followup.FRAMES, None
         from app.domain.rubric import recall_question
         question, dims = recall_question(topics[0])
@@ -105,7 +109,7 @@ def test_self_attention_dialogue_never_repeats_a_question():
     assert a3.startswith("아, 맞다")
     assert "week-05-attention.md" in a3 and "Query와 Key의 내적" in a3
     # 넘어갈 때 맞은 것을 인용하고 다음 주제를 같은 메시지에서 묻는다
-    assert '"q, k, v 행렬이 생성된다"까지는 정확해' in a4
+    assert '"q, k, v 행렬이 생성된다"까지는 나왔어' in a4
     assert "멀티 헤드 어텐션" in a4
     # 자료를 보고 설명해 통과한 것은 맨 통과가 아니다 — answered에도, 🌱에도 남는다
     assert d.state["answered"][0]["topic"] == "셀프 어텐션"
@@ -186,3 +190,18 @@ def test_an_accepted_llm_question_is_what_the_learner_sees():
                  [_obs(depth=(2, 1, 0, 0), evidence=("토큰 간 관계성을 계산", "", "", ""))],
                  writer=lambda messages: AIMessage(written))
     assert d.say("셀프어텐션은 토큰 간 관계성을 계산하는 메커니즘") == written
+
+
+def test_a_meta_reply_that_also_carries_content_keeps_the_content():
+    """"아까 말했잖아" 뒤에 새 설명이 붙어 있으면 그건 메타가 아니라 답이다."""
+    d = Dialogue(["셀프 어텐션", "멀티 헤드 어텐션"],
+                 [_obs(depth=(2, 1, 0, 0), evidence=("토큰 간 관계성을 계산", "", "", "")),
+                  _obs(depth=(2, 1, 0, 0), evidence=("q랑 k를 내적해서 점수를 내고", "", "", ""))])
+
+    d.say("셀프어텐션은 토큰 간 관계성을 계산하는 메커니즘")
+    answer = d.say("아까 말했잖아, q랑 k를 내적해서 점수를 내고 softmax 해서 v에 곱하는 거야")
+
+    assert "softmax 해서 v에 곱하는" in d.judged[-1]          # 판정에 들어갔다
+    assert "softmax 해서 v에 곱하는" in d.state["current_explanation"]   # 쌓였다
+    assert answer.startswith("아, 맞다")                      # 인정은 그대로 붙는다
+    assert not d.repeated

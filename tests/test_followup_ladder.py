@@ -153,7 +153,7 @@ def test_reply_kinds_are_told_apart_before_the_judge_runs(text, kind):
 
 def test_the_closing_line_quotes_what_was_right_and_names_what_was_missing():
     line = f.feedback_line("토큰 간 관계성을 계산", ["mechanism"])
-    assert '"토큰 간 관계성을 계산"까지는 정확해' in line
+    assert '"토큰 간 관계성을 계산"까지는 나왔어' in line
     assert "왜 그렇게 되는지는 아직 안 나왔어" in line
 
 
@@ -183,3 +183,30 @@ def test_the_particle_follows_the_quoted_word():
     assert '"회전 방식이야"라고 했는데' in vowel
     assert f.acknowledge("q, k, v 행렬이 생성된다").endswith('생성된다"였어. ')
     assert f.acknowledge("토큰 간 관계성을 계산").endswith('계산"이었어. ')
+
+
+def test_a_two_letter_prefix_does_not_match_across_a_word_boundary():
+    """"각 도형"의 공백을 지우면 "각도"가 되지만, 그건 학습자가 쓴 말이 아니다."""
+    assert f.word_prefixes("각 도형을 본다") == {"도형", "본다"}
+    assert f.validate_question("각도가 왜 그렇게 되는 거야?",
+                               allowed_text="각 도형을 본다", asked=()) is not None
+
+
+def test_the_closing_line_does_not_claim_the_explanation_was_correct():
+    """판정은 깊이를 보지 사실관계를 보지 않는다 — 틀린 설명을 "정확해"라고 할 수 없다."""
+    line = f.feedback_line("토큰 간 관계성을 계산", ["mechanism"])
+    assert '"토큰 간 관계성을 계산"까지는 나왔어' in line
+    assert "정확" not in line and "맞아" not in line
+
+
+def test_a_template_question_gets_the_same_repeat_check_as_a_written_one():
+    """LLM 문장이 되묻기로 탈락했는데 템플릿이 또 되묻으면 사용자에겐 같은 질문이다."""
+    kw = dict(quote="관계성을 계산", topic="셀프 어텐션")
+    first = f.fallback_question(f.PROBE_STEP, "mechanism", **kw)
+    again = f.fallback_question(f.PROBE_STEP, "mechanism", asked=[first], **kw)
+    assert not f.is_repeat(again, [first])
+
+    text, written_by = f.build_question(f.PROBE_STEP, "mechanism", asked=[first],
+                                        write=lambda **_: first, **kw)
+    assert written_by == "llm_rejected"
+    assert not f.is_repeat(text, [first])
