@@ -21,6 +21,7 @@ from rank_bm25 import BM25Okapi
 
 from app.core import catalog, telemetry
 from app.core.paths import CHROMA_DIR, PROJECT_ROOT
+from app.domain import excerpt as excerpt_text
 from app.domain import rubric
 from app.rag.prompts import (
     DOC_QA_PROMPT, FOLLOWUP_WRITE_PROMPT, TURN_PROMPT, format_doc_chat_history,
@@ -258,35 +259,35 @@ def search_source_paths(user_id: int, query: str, k: int = TOP_K) -> list[str]:
     return _extract_sources(revision.vectorstore.similarity_search(query, k=k))
 
 
-def search_excerpt(user_id: int, query: str) -> tuple[str, str]:
-    """그 사용자의 자료에서 이 주제에 가장 가까운 한 대목과 그 출처. 없으면 ("", "").
+def search_excerpt(user_id: int, query: str, dim: str | None = None) -> tuple[str, str]:
+    """그 사용자의 자료에서 이 주제를 가장 잘 말하는 한 문장과 그 문서 경로. 없으면 ("", "").
 
     2칸의 힌트와 3칸의 발췌는 둘 다 **학습자가 올린 자료**에서만 나온다. 모델이 아는 지식을
     힌트로 쓰면 검증하지 않은 사실을 알려주는 것이고, 그건 이 제품이 하지 않는 일이다.
+
+    청크 하나의 첫머리를 그대로 쓰지 않는다 — 제목줄·링크 문법이 그대로 나간다. 가까운 청크
+    몇 개에서 마크다운을 걷어내고, 남은 문장 중 주제어와 가장 겹치는 문장을 고른다
+    (`domain.excerpt`). 쓸 만한 문장이 없으면 발췌가 없는 것으로 친다.
     """
     from app.core import index  # 순환 import 방지
 
     revision = index.open_active(user_id, build_embeddings())
     if revision is None:
         return "", ""
-    hits = revision.vectorstore.similarity_search_with_relevance_scores(query, k=1)
-    if not hits or hits[0][1] <= RELEVANCE_THRESHOLD:
+    hits = revision.vectorstore.similarity_search_with_relevance_scores(query, k=EXCERPT_CHUNKS)
+    close = [doc for doc, score in hits if score > RELEVANCE_THRESHOLD]
+    if not close:
         return "", ""   # 가까운 대목이 없으면 지어내지 않는다 — 없다고 말하고 🌱로 남긴다
-    doc = hits[0][0]
-    return _one_sentence(doc.page_content), (doc.metadata or {}).get("source_path", "자료")
+    sentence, rank = excerpt_text.pick_excerpt(
+        [(d.page_content, section_path(d.metadata)) for d in close], query, dim)
+    if not sentence:
+        return "", ""
+    # 출처는 청크 메타데이터의 `source`(카탈로그 source_path와 같은 상대경로)다. 예전에는
+    # 없는 키 `source_path`를 읽다가 늘 "자료"로 떨어졌다.
+    return sentence, (close[rank].metadata or {}).get("source", "")
 
 
-EXCERPT_MAX = 160
-
-
-def _one_sentence(text: str) -> str:
-    """발췌는 한 문장까지 — 자료를 통째로 읽어주면 인출이 아니라 받아쓰기가 된다."""
-    flat = " ".join((text or "").split())
-    for end in ("다. ", "다.\n", "? ", "! "):
-        head, sep, _ = flat.partition(end)
-        if sep and len(head) + len(sep) <= EXCERPT_MAX:
-            return (head + sep).strip()
-    return flat[:EXCERPT_MAX].rstrip() + ("…" if len(flat) > EXCERPT_MAX else "")
+EXCERPT_CHUNKS = 3
 
 
 FOLLOWUP_TIMEOUT = float(os.getenv("FOLLOWUP_TIMEOUT", "2.0"))

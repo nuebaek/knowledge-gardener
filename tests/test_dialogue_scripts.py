@@ -54,8 +54,8 @@ class Dialogue:
 
     def __init__(self, topics, observations, *, excerpt=("", ""), writer=None):
         llm = _LLM(observations, writer)
-        node, *_ = make_study_node(llm, llm,
-                                   search_sources=lambda t: [], search_excerpt=lambda t: excerpt)
+        find = excerpt if callable(excerpt) else (lambda t, dim=None: excerpt)   # 주제별로 다를 수 있다
+        node, *_ = make_study_node(llm, llm, search_sources=lambda t: [], search_excerpt=find)
         self.node = node
         self.judged = llm._judge.seen
         first, dims = followup.FRAMES, None
@@ -123,7 +123,7 @@ def test_content_free_reply_is_not_graded_as_an_explanation():
     llm = _LLM([_obs(depth=(2, 1, 0, 0), evidence=("회전 방식", "", "", ""))])
     llm._judge = judge
     node, *_ = make_study_node(llm, llm, search_sources=lambda t: [],
-                               search_excerpt=lambda t: ("", ""))
+                               search_excerpt=lambda t, dim=None: ("", ""))
     state = {"messages": [HumanMessage("RoPE는 위치인코딩의 종류로, 회전 방식이야")],
              "pending": ["RoPE"], "answered": [], "seedlings": [],
              "required_dims": ["definition", "mechanism"], "ladder_step": 0}
@@ -161,7 +161,7 @@ def test_rope_dialogue_walks_down_the_ladder_on_dont_know():
     assert a1 != a2 != a3
     # "몰라"에 바로 넘기지 않고 힌트 칸 -> 자료 발췌 칸으로 내려갔다
     assert "자료에는" in a2
-    assert "week-06-positional-encoding.md" in a3 and "네 말로 설명해볼래" in a3
+    assert "week-06-positional-encoding.md" in a3 and "네 말로" in a3
     # 마지막 칸까지 가고 나서 닫힌다 — 그리고 🌱로 남는다
     assert "RoPE" not in d.state["pending"]
     assert [s["topic"] for s in d.state["seedlings"]] == ["RoPE"]
@@ -289,3 +289,92 @@ def test_a_pass_right_after_the_material_hint_counts_as_assisted():
     assert "자료를 보고 정리했네" in passed
     assert [s["topic"] for s in d.state["seedlings"]] == ["RoPE"]   # 🌱도 같이 심긴다
     assert [a["topic"] for a in d.state["answered"]] == ["RoPE"]
+
+
+# ---------------------------------------------------------------------------
+# 오너의 두 번째 로컬 테스트(2026-12-10, attempts 8~11) — 앞 세션에서 RoPE를 포기한 뒤 이어진
+# Transformers 대화. 자료는 이 청크 하나뿐이고, 날것 마크다운 그대로 검색에서 올라온다.
+# ---------------------------------------------------------------------------
+
+TRANSFORMER_CHUNK = (
+    "### Transformer Overview\n"
+    'In ["Attention Is All You Need"](https://arxiv.org/abs/1706.03762), Vaswani et al. introduced '
+    "the Transformer, which introduces parallelization using self-attention instead of recurrence.\n"
+    "- [Paper](https://arxiv.org/abs/1706.03762)\n"
+)
+TRANSFORMER_SOURCE = "data/writer/til/2026-08-06-transformer-notes.md"
+TRANSFORMER_LINE = "selfattention으로 문장 내에서 단어간 관계를 계산하고, 다음 단어를 예측"
+
+# LLM이 쓴 문장 — 오너 로그에는 탈락 이유("self-attention"·"모델에서")만 남아서, 그 이유가 나올
+# 만한 문장으로 다시 만들었다. 1칸 때는 학습자가 아직 selfattention이라고 쓰기 전이라(attempts 8의
+# 답은 "Transformers에 대해 설명해줘") 그 용어를 먼저 꺼낸 문장은 **정당하게** 떨어진다.
+# 2칸 때는 학습자가 "selfattention"이라고 썼으니 "self-attention"은 같은 말이다.
+WRITTEN_STEP1 = "self-attention으로 단어 간 관계를 계산한다고 했는데, 그게 왜 그렇게 되는 거야?"
+WRITTEN_STEP2 = "그럼 모델에서 self-attention이 정확히 무엇을 가리키는 거야?"
+
+
+def _writer(messages):
+    prompt = messages[-1].content
+    if "TOPIC: Transformers" not in prompt:    # RoPE는 템플릿 문장으로 간다
+        return AIMessage("음 그건 좀 더 설명이 필요해.")
+    return AIMessage(WRITTEN_STEP1 if "STEP: 1" in prompt else WRITTEN_STEP2)
+
+
+def _transformers_dialogue():
+    def find(topic, dim=None):
+        return (TRANSFORMER_CHUNK, TRANSFORMER_SOURCE) if topic == "Transformers" else ("", "")
+
+    turns = ROPE_TURNS[:3] + [
+        ("Transformers에 대해 설명해줘", _obs()),
+        (TRANSFORMER_LINE, _obs()),
+        ("트랜스포머?", _obs(depth=(1, 0, 0, 0), evidence=(TRANSFORMER_LINE, "", "", ""))),
+        ("그건 논문 제목이ㅑㅇ", _obs(depth=(0, 1, 0, 0), evidence=("", TRANSFORMER_LINE, "", ""))),
+    ]
+    d = Dialogue(["RoPE", "Transformers"], [o for _, o in turns], excerpt=find, writer=_writer)
+    return d, [d.say(text) for text, _ in turns]
+
+
+def test_the_transformers_dialogue_the_owner_had_second():
+    d, said = _transformers_dialogue()
+    opening, step1, step2, step3, closing = said[2], said[3], said[4], said[5], said[6]
+    assert said[2].startswith("여기까지 하자")   # RoPE를 포기로 닫는 말도 칭찬으로 열지 않는다
+
+    assert not d.repeated
+    # 앞 주제(RoPE)를 포기로 닫고 Transformers를 연다
+    assert "Transformers" in opening
+    # 1칸: 학습자가 꺼내지 않은 용어를 먼저 말한 문장은 떨어지고 템플릿이 나간다(정당한 탈락)
+    assert step1 != WRITTEN_STEP1 and "self-attention" not in step1
+    # 2칸: 학습자의 "selfattention"과 "self-attention"은 같은 말이고, "모델에서"는 막지 않는다
+    assert step2 == WRITTEN_STEP2
+    # 2칸 힌트: 제목줄 조각("### Transformer…")도 마크다운도 인용하지 않는다
+    assert "###" not in step2 and "](" not in step2 and "http" not in step2
+    # 3칸: 문서 경로가 그대로 나오고, 마크다운이 아니라 문장이며, 어떤 문장에도 맞는 청함이다
+    assert f"(출처: {TRANSFORMER_SOURCE})" in step3
+    assert "출처: 자료" not in step3
+    assert "###" not in step3 and "](" not in step3 and "http" not in step3
+    assert "Vaswani et al. introduced the Transformer" in step3
+    assert "왜 그렇게 되는지" not in step3
+    # 지적("그건 논문 제목이야")은 답이 아니다: 칭찬으로 열지 않고 넘어가며, 지적을 설명으로 쌓지 않는다
+    assert closing.startswith("여기까지 하자")
+    assert "좋아" not in closing.split("—")[0]
+    assert "논문 제목" not in d.state["seedlings"][-1]["user_wording"]
+    assert [s["topic"] for s in d.state["seedlings"]] == ["RoPE", "Transformers"]
+
+
+def test_a_pointed_remark_about_the_shown_material_is_not_graded_or_stored():
+    d, _ = _transformers_dialogue()
+    # 마지막 턴의 판정은 앞서 쌓인 설명으로만 돈다 — 지적 문장은 판정 입력에 없다
+    assert "그건 논문 제목이ㅑㅇ" not in d.state["seedlings"][-1]["user_wording"]
+    assert "그건 논문 제목이ㅑㅇ" not in d.judged[-1].split("User's latest message:")[0]
+
+
+def test_the_judge_only_sees_the_conversation_of_the_current_topic():
+    """앞 주제의 "잘모르겠ㅇ"이 이번 주제의 hedge 근거로 인용되던 문제(attempts 10)."""
+    d, _ = _transformers_dialogue()
+    transformers_calls = d.judged[3:]
+    assert transformers_calls
+    for call in transformers_calls:
+        assert "잘모르겠ㅇ" not in call
+        assert "rope" not in call.lower()
+    # 앞 주제를 판정할 때는 당연히 그 대화가 들어 있다
+    assert "잘모르겠ㅇ" in d.judged[2]

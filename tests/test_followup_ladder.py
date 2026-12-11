@@ -66,7 +66,7 @@ def test_step_three_shows_the_excerpt_with_its_source_and_asks_why():
         source="week-06.md", learner_words=LEARNER, topic="RoPE")
     assert "위치 m에 비례한 각도만큼 회전시킨다." in text
     assert "week-06.md" in text
-    assert "왜 그렇게 되는지 네 말로" in text     # 받아쓰기가 아니라 자기 설명 요청
+    assert "네 말로" in text and "왜 그렇게 되는지" not in text   # 어떤 문장에도 맞는 "다시 말해보기"
     assert written_by == "template"              # 자료 문장을 보여주는 자리 — LLM을 안 쓴다
 
 
@@ -80,8 +80,9 @@ def test_a_question_may_not_introduce_a_term_the_learner_never_used():
 def test_the_hint_source_is_the_only_place_new_terms_may_come_from():
     excerpt = "Query와 Key의 내적으로 각 토큰 쌍의 유사도를 구한다."
     q = "내적으로 구한 값이 뭘 뜻하는지 말해볼래?"
-    assert f.validate_question(q, allowed_text=LEARNER)                      # 힌트 없이는 안 된다
-    assert f.validate_question(q, allowed_text=f"{LEARNER} {excerpt}") is None
+    # 자료에는 나오는데 학습자가 안 쓴 낱말("내적")을 흘리면 답을 알려주는 셈이다
+    assert f.validate_question(q, allowed_text=LEARNER, protected_text=excerpt)
+    assert f.validate_question(q, allowed_text=f"{LEARNER} {excerpt}", protected_text=excerpt) is None
 
 
 def test_a_question_too_close_to_one_already_asked_is_rejected():
@@ -169,7 +170,7 @@ def test_passing_after_seeing_the_excerpt_is_marked_as_helped():
 def test_a_closing_line_without_a_quote_does_not_say_good_for_nothing():
     """인용할 것도 없는데 "좋아"로 시작하면 빈말이 된다."""
     line = f.feedback_line("", ["definition", "mechanism"])
-    assert line.startswith("일단 여기까지 하자")
+    assert line.startswith("여기까지 하자")
     assert "그게 정확히 뭔지" in line and "왜 그렇게 되는지" in line
 
 
@@ -188,8 +189,8 @@ def test_the_particle_follows_the_quoted_word():
 def test_a_two_letter_prefix_does_not_match_across_a_word_boundary():
     """"각 도형"의 공백을 지우면 "각도"가 되지만, 그건 학습자가 쓴 말이 아니다."""
     assert f.word_prefixes("각 도형을 본다") == {"도형", "본다"}
-    assert f.validate_question("각도가 왜 그렇게 되는 거야?",
-                               allowed_text="각 도형을 본다", asked=()) is not None
+    assert f.validate_question("각도가 왜 그렇게 되는 거야?", allowed_text="각 도형을 본다",
+                               protected_text="각도를 잰다", asked=()) is not None
 
 
 def test_the_closing_line_does_not_claim_the_explanation_was_correct():
@@ -260,4 +261,79 @@ def test_ordinary_korean_words_are_not_treated_as_a_leaked_answer():
         assert f.validate_question(fine, allowed_text=allowed, asked=()) is None, fine
     # 답을 통째로 흘리는 쪽(라틴 문자·긴 합성어)은 그대로 막는다
     assert f.validate_question("quaternion으로 돌리는 거야?", allowed_text=allowed, asked=())
-    assert f.validate_question("임베딩 행렬을 어떻게 만드는 거야?", allowed_text=allowed, asked=())
+    assert f.validate_question("소프트맥스 행렬을 어떻게 만드는 거야?", allowed_text=allowed, asked=())
+
+
+# ---------------- 오너의 두 번째 로컬 테스트(Transformers) ----------------
+
+def test_a_term_is_compared_without_case_hyphen_or_space():
+    """학습자는 "selfattention"이라고 썼고 모델은 "self-attention"이라고 썼다 — 같은 말이다."""
+    said = "selfattention으로 문장 내에서 단어간 관계를 계산하고, 다음 단어를 예측"
+    for q in ("self-attention으로 단어 간 관계를 계산한다고 했는데, 그게 왜 그렇게 되는 거야?",
+              "Self Attention이 정확히 뭘 가리키는 거야?",
+              "SELF-ATTENTION은 어디에 써?"):
+        assert f.validate_question(q, allowed_text=said) is None, q
+    # 학습자가 꺼내지 않은 영문 용어는 그대로 막는다
+    assert f.validate_question("quaternion으로 돌리는 거야?", allowed_text=said)
+    assert f.validate_question("self-attention이 뭐야?", allowed_text="Transformers에 대해 설명해줘")
+
+
+def test_a_common_noun_is_not_a_leak_but_a_term_from_the_material_is():
+    said = "selfattention으로 문장 내에서 단어간 관계를 계산하고, 다음 단어를 예측"
+    assert f.validate_question("그럼 모델에서 그게 정확히 무엇을 가리키는 거야?", allowed_text=said) is None
+    assert f.validate_question("모델에서 데이터를 어떻게 쓰는 거야?", allowed_text=said) is None
+    # 자료에는 나오지만 학습자는 쓰지 않은 낱말 — 힌트로 보여주기 전에는 흘리면 안 된다
+    assert f.validate_question("병렬화가 어떻게 되는 거야?", allowed_text=said,
+                               protected_text="순환 없이 병렬화를 한다")
+    assert f.validate_question("병렬화가 어떻게 되는 거야?", allowed_text=said) is None
+
+
+@pytest.mark.parametrize("dim,ask", [
+    ("definition", "이 내용을 네 말로 다시 말해볼래?"),
+    ("mechanism", "이 내용을 네 말로 풀어서"),
+    ("application", "이 내용을 네 말로 다시 말하고"),
+    ("connection", "이 내용을 네 말로 다시 말하고"),
+])
+def test_step_three_asks_to_restate_in_the_learners_words_whatever_the_sentence(dim, ask):
+    """서술형이 아닌 문장(제목·정의·목록)에도 "왜 그렇게 되는지"가 붙던 어색함."""
+    text, _ = f.build_question(f.ASSERT_STEP, dim, excerpt="Transformer는 병렬 학습이 가능한 모델이다.",
+                               source="notes.md", topic="Transformers")
+    assert ask in text
+    assert "왜 그렇게 되는지" not in text
+    assert "(출처: notes.md)" in text
+
+
+def test_step_three_without_a_source_leaves_the_parenthesis_out_instead_of_saying_material():
+    text = f.assertion_question("Transformer는 병렬 학습이 가능한 모델이다.", "", "definition")
+    assert "출처" not in text
+
+
+def test_a_closing_that_did_not_pass_never_opens_with_praise():
+    quoted = f.feedback_line("selfattention으로 단어간 관계를 계산", ["definition", "mechanism"])
+    assert quoted.startswith("여기까지 하자 — ")
+    assert not quoted.startswith("좋아")
+    assert f.feedback_line("", ["mechanism"]).startswith("여기까지 하자")
+    # 통과한 마무리는 그대로 칭찬으로 연다
+    assert f.feedback_line("최댓값만 남겨", []).startswith("좋아")
+
+
+@pytest.mark.parametrize("text,shown,kind", [
+    ("그건 논문 제목이야", True, "meta"),
+    ("그건 논문 제목이ㅑㅇ", True, "meta"),
+    ("그거 아닌데", True, "meta"),
+    ("이건 내가 쓴 말이 아닌데", True, "meta"),
+    # 자료를 보여준 직후가 아니면 같은 말도 진짜 답이다
+    ("그건 논문 제목이야", False, ""),
+    ("그건 어텐션이야", False, ""),
+    # 말머리 뒤에 설명이 길게 붙으면 답이다
+    ("그건 논문 제목이고, 어텐션으로 단어 사이 관계를 계산해서 다음 단어를 예측하는 구조야", True, ""),
+    ("그건 어텐션으로 단어 사이 관계를 계산해서 다음 단어를 예측하는 구조야", True, ""),
+    # 말머리가 없으면 짧아도 답이다
+    ("논문 제목이야", True, ""),
+    ("어텐션이야", True, ""),
+    # 포기·빈 답이 먼저다
+    ("몰라", True, "give_up"),
+    ("ㅇㅇ", True, "empty"),
+])
+def test_a_short_pointed_remark_after_the_material_is_meta_and_nothing_else(text, shown, kind):
+    assert f.classify_reply(text, shown_material=shown) == kind

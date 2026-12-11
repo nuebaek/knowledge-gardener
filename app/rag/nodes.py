@@ -3,6 +3,7 @@ import logging
 from langgraph.graph import MessagesState
 from langchain_core.messages import AIMessage, SystemMessage
 from app.core import attempts, catalog, jobs, telemetry
+from app.domain import excerpt as excerpt_text
 from app.domain import followup, rubric, topics as topic_rules
 from app.domain.rubric import recall_question
 from app.rag.chain import (
@@ -122,7 +123,7 @@ def _unjudged_turn(state: StudySessionState, topic: str, next_topic: str | None)
     pending = [t for t in state["pending"] if t != topic]
     out = {"pending": pending, "current_explanation": "", "ladder_step": 0,
            "asked_dim": None, "asked_questions": [], "empty_nudges": 0,
-           "shown_excerpt": False}
+           "shown_excerpt": False, "topic_start": len(state["messages"])}
     if pending:
         question, dims = rubric.next_topic_question(next_topic)
         out["required_dims"] = list(dims)
@@ -136,24 +137,28 @@ def _unjudged_turn(state: StudySessionState, topic: str, next_topic: str | None)
 def make_study_node(judge_llm, gen_llm, search_sources, search_excerpt=None):
     topic_extractor = apply_fallback(gen_llm, lambda m: m.with_structured_output(TopicList))
     write_followup = make_followup_writer(gen_llm)
-    find_excerpt = search_excerpt if search_excerpt is not None else (lambda topic: ("", ""))
+    find_excerpt = search_excerpt if search_excerpt is not None else (lambda topic, dim=None: ("", ""))
 
     def _ask(topic, step, dim, *, quote, learner_words, asked, on_reject=None):
-        """사다리 한 칸의 질문. (문장, 누가 썼나, 보여준 발췌의 출처).
+        """사다리 한 칸의 질문. (문장, 누가 썼나, 발췌 출처, 발췌를 보여줬나).
 
         문장이 None이면 "3칸인데 자료에 해당 대목이 없다" — 지어내지 않고 넘어간다.
         힌트와 발췌는 학습자가 올린 자료에서만 나온다(모델 지식은 쓰지 않는다).
-        출처는 발췌를 **실제로 보여준** 칸에서만 돌려준다 — 2칸 힌트도 보여준 것이다.
+        발췌는 어디서 오든 마크다운을 걷어낸 문장만 쓴다 — 정리하고 나면 인용할 문장이
+        없는 발췌(제목줄·링크뿐)는 없는 것과 같다.
         """
-        excerpt, source = find_excerpt(topic) if step >= followup.HINT_STEP else ("", "")
+        excerpt, source = find_excerpt(topic, dim) if step >= followup.HINT_STEP else ("", "")
+        excerpt = excerpt_text.usable(excerpt)
+        if not excerpt:
+            source = ""
         if step >= followup.ASSERT_STEP and not excerpt:
-            return None, "template", ""
+            return None, "template", "", False
         text, written_by = followup.build_question(
             step, dim, quote=quote, excerpt=excerpt, source=source, topic=topic,
             learner_words=learner_words, asked=asked, write=write_followup,
             on_reject=on_reject,
         )
-        return text, written_by, (source if excerpt else "")
+        return text, written_by, source, bool(excerpt)
 
     def _move_on(state, topic, next_topic, wording, *, outcome, weak=None, lead=""):
         """이 주제를 닫고 다음으로. 넘어갈 때는 늘 한 줄 피드백이 먼저 붙는다."""
@@ -166,6 +171,7 @@ def make_study_node(judge_llm, gen_llm, search_sources, search_excerpt=None):
             "seedlings": new_state["seedlings"], "current_explanation": "",
             "required_dims": list(next_dims), "ladder_step": 0, "asked_dim": None,
             "asked_questions": [], "empty_nudges": 0, "shown_excerpt": False,
+            "topic_start": len(state["messages"]),   # 다음 주제를 여는 질문이 들어갈 자리
         }
         if not is_complete(new_state):
             out["messages"] = [AIMessage(" ".join(filter(None, (lead, next_q))))]
@@ -179,14 +185,22 @@ def make_study_node(judge_llm, gen_llm, search_sources, search_excerpt=None):
         pending = state["pending"]
         current_topic = pending[0]
         next_topic = pending[1] if len(pending) > 1 else None
-        conversation = flatten_conversation(state["messages"])
         prior_explanation = state.get("current_explanation", "")
         step = state.get("ladder_step", 0)
         asked = list(state.get("asked_questions") or [])
         last_dim = state.get("asked_dim")
         asked_dims = state.get("required_dims") or []  # 이번 질문이 실제로 요구한 차원
         shown_excerpt = bool(state.get("shown_excerpt"))  # 이 주제에서 자료를 보여준 적이 있나
-        reaction = followup.classify_reply(last_user_msg)
+        # 자료 발췌를 보여준 직후(2칸 이후)의 짧은 지적("그건 논문 제목이야")은 답이 아니다.
+        reaction = followup.classify_reply(
+            last_user_msg, shown_material=shown_excerpt and step >= followup.HINT_STEP)
+
+        # 판정에는 **이 주제를 연 질문부터**의 대화만 준다. 20개 창을 그대로 주면 앞 주제의
+        # 답("모르겠ㅇ")이 이번 주제의 hedge 근거로 인용된다(2026-12-10 attempts 10).
+        # 메타 발화("그건 논문 제목이야")는 채점에서 빼는 말이라 대화에서도 뺀다 — 안 그러면 판정이
+        # 그 말을 hedge 근거로 인용한다(attempts 11).
+        scoped = state["messages"][state.get("topic_start") or 0:]
+        conversation = flatten_conversation(scoped[:-1] if reaction == "meta" else scoped)
 
         # 내용이 0인 답("ㅇㅇ"). 판정도 기록도 하지 않는다 — 답이 아니라서 지표를 오염시키고,
         # 채점은 누적 설명을 보기 때문에 앞 턴 점수를 물려받아 설명으로 통과해버린다.
@@ -204,7 +218,7 @@ def make_study_node(judge_llm, gen_llm, search_sources, search_excerpt=None):
                                 weak=asked_dims,
                                 lead=followup.feedback_line("", asked_dims))
             dim = followup.pick_dim(asked_dims, last_dim)
-            text, written_by, excerpt_path = _ask(
+            text, written_by, excerpt_path, shown = _ask(
                 current_topic, next_q_step, dim, quote="",
                 learner_words=prior_explanation, asked=asked)
             if text is None:
@@ -215,14 +229,14 @@ def make_study_node(judge_llm, gen_llm, search_sources, search_excerpt=None):
                                      f"{followup.NO_MATERIAL_MESSAGE}")
             return {"ladder_step": next_q_step, "asked_dim": dim, "empty_nudges": 0,
                     "asked_questions": asked + [text], "messages": [AIMessage(text)],
-                    "shown_excerpt": shown_excerpt or bool(excerpt_path)}
+                    "shown_excerpt": shown_excerpt or shown}
 
         # "방금 설명했잖아" — 새 설명이 아니다. 누적된 답을 다시 판정하고, 그 말을 기록에
         # 섞지 않는다. 사용자에게는 먼저 인정하고 나서 **다른** 질문으로 넘어간다.
         # 같은 말에 새 설명이 붙어 있으면("아까 말했잖아, q랑 k를 내적해서…") 그건 답이다 —
         # 메타로 처리하면 그 설명이 채점도 저장도 되지 않고 사라진다. 짚은 것만 인정한다.
         meta = reaction == "meta"
-        ack = meta or followup.mentions_earlier(last_user_msg)
+        ack = followup.mentions_earlier(last_user_msg)   # "아까 말했잖아"만 인정한다. 자료 지적엔 안 붙인다
         if meta and prior_explanation:
             full_explanation, judge_message = prior_explanation, prior_explanation
         elif prior_explanation:
@@ -281,12 +295,13 @@ def make_study_node(judge_llm, gen_llm, search_sources, search_excerpt=None):
                 reask, rung = None, followup.next_step(step)
             else:
                 rung = result.next_step
+            shown = False
             if reask:
                 text, written_by, excerpt_path = reask, "template", ""
             elif rung is None:
                 text, written_by, excerpt_path = None, "template", ""
             else:
-                text, written_by, excerpt_path = _ask(
+                text, written_by, excerpt_path, shown = _ask(
                     current_topic, rung, dim, quote=quote or "",
                     learner_words=full_explanation, asked=asked,
                     on_reject=reject_reasons.append)
@@ -308,7 +323,7 @@ def make_study_node(judge_llm, gen_llm, search_sources, search_excerpt=None):
             return {"current_explanation": full_explanation, "ladder_step": rung,
                     "asked_dim": dim, "asked_questions": asked + [text], "empty_nudges": 0,
                     "required_dims": result.next_required_dims,
-                    "shown_excerpt": shown_excerpt or bool(excerpt_path),
+                    "shown_excerpt": shown_excerpt or shown,
                     "messages": [AIMessage(text)]}
 
         # 넘어간다 — 맞은 것(인용)과 빠진 것을 한 줄로 말하고 다음 주제 질문을 같은 메시지에.
@@ -380,7 +395,7 @@ def make_study_node(judge_llm, gen_llm, search_sources, search_excerpt=None):
             "awaiting_topic_confirm": False,
             "selected_topics": None,
             "ladder_step": 0, "asked_dim": None, "asked_questions": [], "empty_nudges": 0,
-            "shown_excerpt": False,
+            "shown_excerpt": False, "topic_start": len(state["messages"]),
             "messages": [AIMessage(question)],
         }
 
@@ -406,7 +421,7 @@ def make_study_node(judge_llm, gen_llm, search_sources, search_excerpt=None):
             "umbrella": state.get("umbrella") or topics.umbrella,
             "awaiting_finalize": False,
             "ladder_step": 0, "asked_dim": None, "asked_questions": [], "empty_nudges": 0,
-            "shown_excerpt": False,
+            "shown_excerpt": False, "topic_start": len(state["messages"]),
             "messages": [AIMessage(question)],
         }
 

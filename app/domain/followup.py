@@ -41,6 +41,7 @@ import logging
 import re
 from collections.abc import Iterable
 
+from app.domain import excerpt as excerpt_text
 from app.schemas.rag import DIMS
 
 logger = logging.getLogger(__name__)
@@ -91,11 +92,20 @@ DIM_MISSING = {
     "connection": "다른 개념과 뭐가 다른지",
 }
 
-ASSERT_TEMPLATE = (
+# 3칸: 자료 문장을 보여주고 "네 말로 다시" 청한다(self-explanation). "왜 그렇게 되는지"를
+# 못 박으면 서술형이 아닌 문장(제목·정의·목록)에는 어색하다 — 어떤 문장에도 맞는 "다시 말해보기"
+# 로 열고, 차원별로 덧붙일 한 가지만 다르게 한다.
+ASSERT_LEAD = (
     '그럼 같이 보자. 네가 올린 자료에는 이렇게 적혀 있어.\n'
-    '  "{excerpt}"  (출처: {source})\n'
-    '이 문장이 왜 그렇게 되는지 네 말로 설명해볼래?'
+    '  "{excerpt}"{source}\n'
 )
+ASSERT_ASK = {
+    "definition": "이 내용을 네 말로 다시 말해볼래?",
+    "mechanism": "이 내용을 네 말로 풀어서, 어떤 식으로 돌아가는지까지 말해볼래?",
+    "application": "이 내용을 네 말로 다시 말하고, 어디에 쓰이는지도 덧붙여볼래?",
+    "connection": "이 내용을 네 말로 다시 말하고, 다른 것과 어떻게 다른지도 덧붙여볼래?",
+}
+
 NO_MATERIAL_MESSAGE = (
     "이건 네가 올린 자료에도 없네. 내가 지어내서 알려주진 않을게 — 🌱로 남겨두고 "
     "자료를 보충한 다음에 다시 물어볼게."
@@ -196,47 +206,80 @@ def word_prefixes(text: str) -> set[str]:
     return {w[:2] for w in _TOKEN.findall((text or "").lower()) if len(w) >= 2}
 
 
-# 용언 활용형의 꼬리. 이걸로 끝나는 말은 아무리 길어도 개념 이름이 아니다 — "유지하는",
-# "작동하는지"처럼 질문을 만드는 말이다.
+# 용언 활용형의 꼬리. 이걸로 끝나는 말은 개념 이름이 아니라 질문을 만드는 말이다.
 VERBAL_TAIL = ("하는", "하는지", "한다", "하고", "하면", "하게", "하지", "해서", "해도", "해야",
                "했어", "했는지", "되는", "되는지", "된다", "되고", "되면", "되게", "됐어",
                "시키는", "시킨다", "지는", "주는", "있는", "없는", "같은", "라는", "이라는",
                "라고", "이라고", "가는", "오는", "보는", "쓰는", "나는", "드는", "두는",
                "인가", "인지", "일까", "할까", "될까", "시키면", "시켜", "시키고")
-TERM_MIN_LEN = 3   # 개념 이름으로 볼 최소 길이. 두 글자는 "대해·모두"처럼 평범한 말이 너무 많다
+# 자료에 없는 한국어 낱말을 새 용어로 볼 최소 길이(조사 뗀 뒤). "모델·데이터·문장"처럼 흔한
+# 명사는 대부분 세 글자 이하이고, 모델 지식이 새는 쪽("소프트맥스·파라미터")은 넷 이상이다.
+TERM_MIN_LEN = 4
+
+# 한국어 낱말 끝의 조사. 긴 것부터 뗀다. 뗀 뒤 두 글자가 남지 않으면 떼지 않는다.
+KO_PARTICLES = ("에서는", "으로는", "이라는", "에서", "으로", "에게", "한테", "까지", "부터", "처럼",
+                "보다", "에는", "이라", "라는", "이고", "이며", "에도", "로는", "은", "는", "이", "가",
+                "을", "를", "의", "에", "로", "도", "만", "와", "과", "랑")
 
 
-def _is_concept_term(token: str) -> bool:
-    """이 토큰이 '답이 될 수 있는 개념 이름'처럼 생겼나.
+def strip_particle(word: str) -> str:
+    for tail in KO_PARTICLES:
+        if word.endswith(tail) and len(word) - len(tail) >= 2:
+            return word[:-len(tail)]
+    return word
 
-    실측(오너의 RoPE 대화 + 같은 입력 재현 6회): 학습자가 쓰지 않은 말이라는 이유로
-    "대해·모두·말에·유지하는·이용하는"까지 떨어져 LLM 문장이 전부 탈락했다. 평범한 한국어
-    낱말은 끝이 없어서 목록으로는 못 막는다 — 모양으로 가른다. 대신 두 글자 전문용어
-    (조어·약어)는 통과할 수 있다. 답을 통째로 흘리는 쪽은 라틴 문자와 긴 합성어다.
+
+def squash(text: str) -> str:
+    """영문 용어 비교용 — 대소문자·하이픈·공백·점을 무시한다. "self-attention" == "selfattention"."""
+    return re.sub(r"[^0-9a-z가-힣]", "", (text or "").lower())
+
+
+def _latin_known(token: str, squashed_allowed: str) -> bool:
+    key = squash(token)
+    if not key or key in squashed_allowed:
+        return True
+    # 복수형·소유격 같은 꼬리("Transformers" ↔ "Transformer")는 같은 말로 본다
+    return len(key) > 3 and key.endswith("s") and key[:-1] in squashed_allowed
+
+
+def _reveals_new_term(text: str, allowed: str, protected: str = "") -> str | None:
+    """답을 흘리는 용어를 돌려준다(없으면 None).
+
+    막는 것은 세 가지다:
+      - 학습자도 주제도 쓰지 않은 **영문 용어**(quaternion·softmax) — 모델 지식이 새는 길이다.
+        대소문자·하이픈·공백은 무시해서 비교한다("self-attention" = 학습자의 "selfattention").
+      - 학습자가 쓰지 않았는데 **자료에는 나오는** 한국어 낱말(protected). 2칸이 자료 한 대목을
+        보여주고 나서 그 안의 낱말을 질문에 흘리면 답을 알려주는 셈이다.
+      - 학습자가 쓰지 않은 **긴 한국어 전문어**(조사 뗀 뒤 네 글자 이상, 용언 활용형 제외).
+    그 밖의 한국어 낱말은 막지 않는다. "모델에서" 같은 흔한 명사까지 새 용어로 보면 LLM 문장이
+    전부 떨어지고 사용자는 고정 문장만 본다(2026-12-10 오너 로컬 테스트, 두 문장 모두 탈락).
     """
-    return len(token) >= TERM_MIN_LEN and not token.endswith(VERBAL_TAIL)
-
-
-def _reveals_new_term(text: str, allowed: str) -> str | None:
-    """학습자도 자료도 쓰지 않은 용어를 돌려준다(없으면 None) — 그게 '답 노출'이다."""
     allowed_all = f"{allowed} {SCAFFOLD_TEXT}"
-    prefixes = word_prefixes(allowed_all)
-    lower = allowed_all.lower()
+    squashed = squash(allowed_all)
+    known = word_prefixes(allowed_all)
+    secret = word_prefixes(protected)
     for token in _TOKEN.findall(text or ""):
         if len(token) < 2:
             continue
         if token[0].isascii():   # quaternion·softmax — 답을 통째로 흘리는 쪽
-            if token.lower() in lower:
+            if _latin_known(token, squashed):
                 continue
             return token
-        if token[:2] in prefixes:   # 조사·어미는 떨어져 나가도 앞 두 글자는 남는다
-            continue
-        if _is_concept_term(token):
+        stem = strip_particle(token)
+        if stem[:2] in known:
+            continue   # 학습자가 쓴 말(조사·어미는 앞 두 글자로 흘린다)
+        if stem[:2] in secret or _is_concept_term(stem):
             return token
     return None
 
 
-def validate_question(text, *, allowed_text: str, asked: Iterable[str] = ()) -> str | None:
+def _is_concept_term(token: str) -> bool:
+    """이 토큰이 '답이 될 수 있는 긴 전문어'처럼 생겼나 — 용언 활용형은 아니다."""
+    return len(token) >= TERM_MIN_LEN and not token.endswith(VERBAL_TAIL)
+
+
+def validate_question(text, *, allowed_text: str, asked: Iterable[str] = (),
+                      protected_text: str = "") -> str | None:
     """통과면 None, 떨어지면 이유 문자열. 떨어진 문장은 쓰지 않고 템플릿으로 간다."""
     if not isinstance(text, str):
         return "문장이 아님"
@@ -247,7 +290,7 @@ def validate_question(text, *, allowed_text: str, asked: Iterable[str] = ()) -> 
         return "질문 하나로 끝나지 않음"
     if is_repeat(q, asked):
         return "이미 한 질문과 거의 같음"
-    leaked = _reveals_new_term(q, allowed_text)
+    leaked = _reveals_new_term(q, allowed_text, protected_text)
     if leaked:
         return f"새 용어 노출: {leaked}"
     return None
@@ -291,7 +334,12 @@ def hint_quote(quote: str = "") -> str:
 
 
 def hint_lead(excerpt: str = "", quote: str = "") -> str:
-    """2칸의 힌트. 자료 발췌가 있으면 그것, 없으면 학습자 자신의 말. 모델 지식은 쓰지 않는다."""
+    """2칸의 힌트. 자료 발췌가 있으면 그것, 없으면 학습자 자신의 말. 모델 지식은 쓰지 않는다.
+
+    발췌도 마크다운 정리를 거친다 — 제목줄·링크 문법은 인용하지 않고, 정리하고 나면 인용할
+    문장이 없으면 자료 힌트 없이 학습자의 말로 넘어간다.
+    """
+    excerpt = excerpt_text.usable(excerpt)
     if excerpt:
         head = _head(excerpt)
         return f'자료에는 "{head}"{particle(head, "이라고", "라고")} 적혀 있어. '
@@ -337,11 +385,14 @@ def clean_quote(text: str, limit: int) -> str:
 
 def hint_source_text(excerpt: str = "", quote: str = "") -> str:
     """2칸에서 새 용어로 쓰는 게 허용되는 출처 — 힌트에 실제로 들어간 말뿐."""
+    excerpt = excerpt_text.usable(excerpt)
     return _head(excerpt) if excerpt else hint_quote(quote)
 
 
-def assertion_question(excerpt: str, source: str) -> str:
-    return ASSERT_TEMPLATE.format(excerpt=excerpt, source=source)
+def assertion_question(excerpt: str, source: str = "", dim: str = "definition") -> str:
+    """3칸 문장. 출처가 있으면 문서 경로를 그대로 보여준다(없으면 괄호를 아예 빼 — "자료"로 채우지 않는다)."""
+    lead = ASSERT_LEAD.format(excerpt=excerpt, source=f"  (출처: {source})" if source else "")
+    return lead + ASSERT_ASK.get(dim, ASSERT_ASK["definition"])
 
 
 def empty_nudge(dim: str) -> str:
@@ -358,7 +409,7 @@ def _template(step: int, dim: str, *, quote: str = "", excerpt: str = "", source
               topic: str = "") -> str:
     """그 칸·그 차원의 고정 문장. 보여줄 게 없으면 빈 문자열."""
     if step >= ASSERT_STEP:
-        return assertion_question(excerpt, source) if excerpt else ""
+        return assertion_question(excerpt, source, dim) if excerpt else ""
     if step == HINT_STEP:
         return f'{hint_lead(excerpt, quote)}{FRAMES[dim]["narrow"]}'
     lead = f'방금 "{quote}"{particle(quote, "이라고", "라고")} 했는데, ' if quote else ""
@@ -398,7 +449,7 @@ def build_question(step: int, dim: str, *, quote: str = "", excerpt: str = "", s
     3칸은 템플릿만 쓴다 — 자료 문장을 그대로 보여주는 자리라 LLM이 손댈 게 없다.
     """
     if step >= ASSERT_STEP:
-        return assertion_question(excerpt, source), "template"
+        return assertion_question(excerpt, source, dim), "template"
 
     allowed_extra = hint_source_text(excerpt, quote) if step == HINT_STEP else ""
     fallback = fallback_question(step, dim, asked=asked, quote=quote, excerpt=excerpt,
@@ -412,7 +463,8 @@ def build_question(step: int, dim: str, *, quote: str = "", excerpt: str = "", s
                           topic=topic, learner_words=learner_words, asked=list(asked or ()))
     except Exception as exc:
         return fallback, _rejected(f"{type(exc).__name__}: {exc}", step, dim, on_reject)
-    reason = validate_question(candidate, allowed_text=allowed, asked=asked)
+    reason = validate_question(candidate, allowed_text=allowed, asked=asked,
+                               protected_text=excerpt if step == HINT_STEP else "")
     if reason is None:
         return " ".join(candidate.split()), "llm"
     return fallback, _rejected(reason, step, dim, on_reject)
@@ -431,11 +483,10 @@ def feedback_line(quote: str = "", weak: Iterable[str] = (), *, assisted: bool =
     missing = [DIM_MISSING[d] for d in DIMS if d in set(weak or ())]
     if assisted:
         head = "좋아, 자료를 보고 정리했네"
-    elif quote or not missing:
-        head = "좋아"
+    elif missing:
+        head = "여기까지 하자"   # 통과 못 하고 끝나는 자리 — 칭찬하는 말로 열지 않는다
     else:
-        head = "일단 여기까지 하자"   # 인용할 것도 없는데 "좋아"라고 하면 빈말이 된다
-    # 판정은 깊이를 보지 평가하지 않는다 — "정확해"라고 하면 틀린 설명을 칭찬하게 된다
+        head = "좋아"
     parts = [f'{head} — "{quote}"까지는 나왔어.' if quote else f"{head}."]
     if missing:
         parts.append(f"{', '.join(missing)}는 아직 안 나왔어.")
@@ -462,8 +513,28 @@ def mentions_earlier(text: str) -> bool:
     return any(m in (text or "") for m in META_MARKERS)
 
 
-def classify_reply(text: str) -> str:
-    """"" (보통 답) · empty(내용 0) · meta("설명했잖아") · give_up("몰라"). 판정 LLM 앞에서 돈다.
+# 보여준 자료·질문을 가리키며 한마디 하는 말머리. "그건 논문 제목이야" — 답이 아니라 지적이다.
+POINTING_LEADS = ("그건", "그거", "그게", "이건", "이거", "이게", "저건", "저거", "그 문장", "이 문장")
+POINTING_MAX_LEN = 12   # 말머리를 떼고 이보다 길면 지적이 아니라 설명이 붙은 답이다
+
+
+def is_pushback(text: str) -> bool:
+    """자료를 보여준 직후의 짧은 지적("그건 논문 제목이야", "그거 아닌데")인가.
+
+    **자료나 질문을 보여준 직후일 때만** 부른다. 그 밖에서 "그건 어텐션이야"는 진짜 답이다.
+    말머리 뒤에 설명이 길게 붙으면("그건 논문 제목이고, 어텐션으로 관계를 계산해") 답이다.
+    """
+    raw = (text or "").strip()
+    for lead in POINTING_LEADS:
+        if raw.startswith(lead):
+            rest = re.sub(r"[\s.!~?,·…]+", "", raw[len(lead):])
+            return 0 < len(rest) <= POINTING_MAX_LEN
+    return False
+
+
+def classify_reply(text: str, *, shown_material: bool = False) -> str:
+    """"" (보통 답) · empty(내용 0) · meta("설명했잖아", 보여준 자료를 짚는 지적) · give_up("몰라").
+    판정 LLM 앞에서 돈다. shown_material: 방금 질문이 자료 발췌를 보여줬나.
 
     메타·포기로 보는 것은 **표지를 떼면 남는 말이 거의 없을 때**뿐이다. "아까 말했잖아,
     q랑 k를 내적해서…"를 메타로 처리하면 뒤에 붙은 새 설명이 채점도 저장도 되지 않고
@@ -474,6 +545,8 @@ def classify_reply(text: str) -> str:
     if not stripped or stripped.lower() in EMPTY_REPLIES:
         return "empty"
     if mentions_earlier(raw) and _without(raw, META_MARKERS) <= NO_CONTENT_MAX_LEN:
+        return "meta"
+    if shown_material and is_pushback(raw):
         return "meta"
     if len(stripped) <= GIVE_UP_MAX_LEN and any(m in raw for m in GIVE_UP_MARKERS):
         return "give_up"

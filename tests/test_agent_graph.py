@@ -120,7 +120,7 @@ def graph_env(isolated_writer, monkeypatch):
         fake = FakeLLM(**kwargs)
         tools = make_tools(llm=fake, qa_graph=_FakeQAGraph())
         return fake, build_agent_graph(llm=fake, tools=tools, search_sources=_fake_search,
-                                       judge_llm=fake, search_excerpt_fn=lambda topic: excerpt)
+                                       judge_llm=fake, search_excerpt_fn=lambda topic, dim=None: excerpt)
 
     return _build
 
