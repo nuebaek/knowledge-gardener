@@ -118,3 +118,20 @@ def test_asks_to_save_reads_a_request_and_not_a_refusal():
         assert asks_to_save(yes), yes
     for no in ("Transformers에 대해 설명해줘", "응", "저장하지 마", "저장 말고 더 할래", ""):
         assert not asks_to_save(no), no
+
+
+def test_refuses_to_save_pairs_with_asks_to_save():
+    from app.domain.topics import asks_to_save, refuses_to_save
+    for no in ("아니", "아니요", "아뇨", "안 해", "안해", "됐어", "괜찮아", "싫어", "저장하지 마", "저장 말고", "아니 저장 안 해"):
+        assert refuses_to_save(no), no
+        assert not asks_to_save(no), no
+    # 긴 말이나 새 주제, 저장 요청, 되묻기는 거절이 아니다
+    for other in ("응", "저장해줘", "응 저장해", "아니 근데 RoPE도 배웠어", "아 맞다 residual connection도 배웠어", "아니 없어", "없어",
+                  "노트에 대해 설명해줘", "Transformers에 대해 설명해줘", ""):
+        assert not refuses_to_save(other), other
+
+
+def test_canonical_strips_what_clean_topics_would_strip():
+    from app.domain.topics import canonical
+    assert canonical("Rope에 대해 배웠어") == "Rope"
+    assert canonical("RoPE") == "RoPE"

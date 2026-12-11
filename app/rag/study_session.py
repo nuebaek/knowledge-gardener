@@ -1,5 +1,7 @@
 import re
 
+from app.domain import topics as topic_rules
+
 MAX_CONTEXT_MESSAGES = 20
 
 
@@ -57,7 +59,7 @@ def serialize_for_daily_note(state: dict) -> str:
 
 
 def new_session(topics: list, umbrella: str = "") -> dict:
-    return {"pending": list(topics), "answered": [], "seedlings": [], "umbrella": umbrella}
+    return {"pending": [topic_rules.canonical(t) for t in topics], "answered": [], "seedlings": [], "umbrella": umbrella}
 
 
 DIM_LABELS = {"definition": "정의", "mechanism": "원리", "application": "적용", "connection": "연결"}
@@ -73,9 +75,9 @@ def apply_verdict(state: dict, topic: str, verdict: str, wording: str, weak: lis
     seedlings = list(state["seedlings"])
 
     if verdict in ("explained", "assisted"):
-        answered.append({"topic": topic, "explanation": wording})
+        answered.append({"topic": topic_rules.canonical(topic), "explanation": wording})
     if verdict != "explained":
-        seedling = {"topic": topic, "user_wording": wording}
+        seedling = {"topic": topic_rules.canonical(topic), "user_wording": wording}
         if verdict == "assisted":
             seedling["assisted"] = True
         if weak:

@@ -388,3 +388,41 @@ def test_a_request_to_save_saves_even_if_it_names_a_finished_topic(tmp_path, mon
     # 거절은 저장이 아니다
     out = node(_transformers_done_state("Transformers는 저장하지 마"))
     assert "saved_documents" not in out
+
+
+# --- 2026-12-11 오너 로컬 테스트(2855004): 거절, 정리 안 된 이름 ------------------------
+
+def test_refusing_to_save_does_not_save_and_the_next_topic_starts_a_new_round(tmp_path, monkeypatch):
+    saved = []
+    monkeypatch.setattr("app.rag.nodes.save_raw_session", lambda **kw: saved.append(kw) or tmp_path / "raw.md")
+    monkeypatch.setattr("app.rag.nodes.write_daily_note", lambda **kw: saved.append(kw) or tmp_path / "n.md")
+    node = _confirm_finalize_node_with(TopicList(topics=["RoPE"], umbrella=""), None)
+
+    for reply in ("아니", "아니요", "안 해", "됐어"):
+        out = node(_transformers_done_state(reply))
+        assert out["messages"][0].content == "알겠어, 저장 안 할게. 다른 주제로 이어가려면 말해줘.", reply
+        assert out["awaiting_finalize"] is False
+        assert out["answered"] == [] and out["seedlings"] == []
+    assert saved == []
+
+    # 거절 뒤 상태로 새 주제를 말하면 이미 끝낸 주제 알림이 아니라 새 라운드(질문)가 열린다
+    after = {**_transformers_done_state("RoPE도 배웠어"), **{k: out[k] for k in ("answered", "seedlings", "umbrella")}}
+    opened = node(after)
+    assert opened["pending"] == ["RoPE"] and "saved_documents" not in opened
+
+
+def test_a_raw_name_left_in_an_old_checkpoint_is_announced_by_its_clean_name():
+    """"Rope에 대해 배웠어는 방금 했어"가 나왔던 상태 — 알림은 정리된 이름으로 말한다."""
+    node = _confirm_finalize_node_with(TopicList(topics=["Rope"], umbrella=""), None)
+    state = _transformers_done_state("오늘은 rope에 대해 배웠어")
+    state["seedlings"] = [{"topic": "Rope에 대해 배웠어", "user_wording": "회전으로 위치를 넣는다"}]
+
+    out = node(state)
+    assert out["messages"][0].content == "Rope는 방금 했어. 저장할까?"
+
+
+def test_verdicts_store_the_clean_topic_name():
+    state = new_session(["Rope에 대해 배웠어"])
+    assert state["pending"] == ["Rope"]
+    state = apply_verdict({**state, "pending": ["Rope에 대해 배웠어"]}, "Rope에 대해 배웠어", "explained", "회전")
+    assert [a["topic"] for a in state["answered"]] == ["Rope"]

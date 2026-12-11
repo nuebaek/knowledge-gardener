@@ -401,11 +401,17 @@ def make_study_node(judge_llm, gen_llm, search_sources, search_excerpt=None):
 
     def confirm_finalize_node(state: StudySessionState):
         last_user_msg = state["messages"][-1].content
+        if topic_rules.refuses_to_save(last_user_msg):
+            # 저장하지 않는다. 세션을 비워 두면 다음에 새 주제를 말할 때 새 라운드가 열린다.
+            return {"awaiting_finalize": False, "answered": [], "seedlings": [], "umbrella": "",
+                    "messages": [AIMessage("알겠어, 저장 안 할게. 다른 주제로 이어가려면 말해줘.")]}
         messages = TOPIC_EXTRACT_PROMPT.invoke({"conversation": f"human: {last_user_msg}"}).to_messages()
         topics = topic_extractor.invoke(messages)
 
-        # 이번 세션에서 이미 판정 끝난 토픽은 새 주제가 아니다.
-        done = {a["topic"] for a in state["answered"]} | {s["topic"] for s in state["seedlings"]}
+        # 이번 세션에서 이미 판정 끝난 토픽은 새 주제가 아니다. 이름은 늘 정리된 모양으로 본다
+        # (예전 체크포인트에 "Rope에 대해 배웠어" 같은 원문이 남아 있을 수 있다).
+        done = {topic_rules.canonical(a["topic"]) for a in state["answered"]} \
+            | {topic_rules.canonical(s["topic"]) for s in state["seedlings"]}
         # 학습자가 이번 세션에서 한 설명. 거기서 떠온 구절은 주제가 아니다.
         said = " ".join([a["explanation"] for a in state["answered"]]
                         + [s["user_wording"] for s in state["seedlings"]])

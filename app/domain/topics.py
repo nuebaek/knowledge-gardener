@@ -137,3 +137,27 @@ def asks_to_save(text: str) -> bool:
     """
     text = text or ""
     return "저장" in text and not any(n in text for n in SAVE_NEGATIONS)
+
+
+# 마무리 질문에 대한 거절. 짧은 말만 본다 — "아니 근데 RoPE도 배웠어"는 새 주제다.
+REFUSALS = ("아니", "아뇨", "안 해", "안해", "됐어", "됐다", "괜찮아", "싫어", "ㄴㄴ", "노", "no", "그만", "취소", "나중에")
+REFUSAL_MAX_LEN = 10
+
+
+def refuses_to_save(text: str) -> bool:
+    """마무리 질문("저장할까요?")에 거절했나 — "아니", "아니요", "안 해", "됐어", "저장하지 마".
+
+    asks_to_save와 짝이다. 저장 얘기가 들어 있으면 그쪽 판정(부정어)을 따르고,
+    아니면 짧은 거절 표현만 거절로 본다.
+    """
+    text = (text or "").strip().strip(".!~ ")
+    if "저장" in text:
+        return not asks_to_save(text)
+    # "아니 없어"는 마무리 질문의 뒷절("더 이야기하고 싶은 게 있으면")에 대한 답이다 — 저장해도 좋다는 뜻.
+    return len(text) <= REFUSAL_MAX_LEN and "없" not in text and text.lower().startswith(REFUSALS)
+
+
+def canonical(name: str) -> str:
+    """상태에 들어가는 주제 이름은 늘 이 모양이다 — "Rope에 대해 배웠어"가 아니라 "Rope"."""
+    cleaned = clean_topics([name])
+    return cleaned[0] if cleaned else name
