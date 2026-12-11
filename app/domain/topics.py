@@ -125,3 +125,15 @@ def mentioned(topics, text: str) -> list[str]:
 def same_topic(a: str, b: str) -> bool:
     """같은 주제를 가리키나 — 철자(대소문자·띄어쓰기·하이픈·영문 복수형)만 다른 것까지."""
     return in_text(a, b) or in_text(b, a)
+
+
+SAVE_NEGATIONS = ("말고", "하지 마", "하지마", "안 ", "안해", "싫", "나중", "취소")
+
+
+def asks_to_save(text: str) -> bool:
+    """마무리 질문("저장할까요?")에 저장해 달라고 답했나 — "응 저장해", "Transformers 노트로 저장해줘".
+
+    "저장하지 마", "저장 말고"처럼 거절하는 말이 같이 있으면 아니다.
+    """
+    text = text or ""
+    return "저장" in text and not any(n in text for n in SAVE_NEGATIONS)

@@ -369,3 +369,22 @@ def test_saying_yes_after_the_notice_still_saves(tmp_path, monkeypatch):
     node = _confirm_finalize_node_with(TopicList(topics=[], umbrella=""), None)
     out = node(_transformers_done_state("응 저장해줘"))
     assert out["saved_documents"] == [{"type": "dailynote", "file_name": "t.md"}]
+
+
+def test_a_request_to_save_saves_even_if_it_names_a_finished_topic(tmp_path, monkeypatch):
+    """"Transformers 노트로 저장해줘"는 저장이고, "Transformers에 대해 설명해줘"는 방금 했다는 알림이다."""
+    monkeypatch.setattr("app.rag.nodes.save_raw_session", lambda **kw: tmp_path / "raw.md")
+    monkeypatch.setattr("app.rag.nodes.write_daily_note", lambda **kw: tmp_path / "t.md")
+    node = _confirm_finalize_node_with(TopicList(topics=["Transformers"], umbrella=""), None)
+
+    for reply in ("Transformers 노트로 저장해줘", "응 Transformers 저장해", "저장"):
+        out = node(_transformers_done_state(reply))
+        assert out["saved_documents"] == [{"type": "dailynote", "file_name": "t.md"}], reply
+
+    out = node(_transformers_done_state("Transformers에 대해 설명해줘"))
+    assert out["messages"][0].content == "Transformers는 방금 했어. 저장할까?"
+    assert "saved_documents" not in out
+
+    # 거절은 저장이 아니다
+    out = node(_transformers_done_state("Transformers는 저장하지 마"))
+    assert "saved_documents" not in out

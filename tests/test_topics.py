@@ -110,3 +110,11 @@ def test_mentioned_finds_a_finished_topic_in_the_learners_words():
     from app.domain.topics import mentioned
     assert mentioned(["Transformers", "RoPE"], "Transformers에 대해 설명해줘") == ["Transformers"]
     assert mentioned(["Transformers"], "응 저장해줘") == []
+
+
+def test_asks_to_save_reads_a_request_and_not_a_refusal():
+    from app.domain.topics import asks_to_save
+    for yes in ("저장", "응 저장해줘", "Transformers 노트로 저장해줘", "네 저장해주세요"):
+        assert asks_to_save(yes), yes
+    for no in ("Transformers에 대해 설명해줘", "응", "저장하지 마", "저장 말고 더 할래", ""):
+        assert not asks_to_save(no), no

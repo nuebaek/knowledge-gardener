@@ -417,8 +417,9 @@ def make_study_node(judge_llm, gen_llm, search_sources, search_excerpt=None):
         if not fresh:
             # 이미 끝낸 주제를 다시 말했다면("Transformers에 대해 설명해줘") 저장 확인으로 넘기지도,
             # 조용히 저장하지도 않고 알려준다. 추출기가 아무것도 못 찾은 경우에도 말에서 직접 본다.
+            # 다만 저장해 달라는 말이 같이 있으면("Transformers 노트로 저장해줘") 바로 저장한다.
             again = topic_rules.mentioned(sorted(done), last_user_msg)
-            if again:
+            if again and not topic_rules.asks_to_save(last_user_msg):
                 names = ", ".join(again)
                 return {"messages": [AIMessage(
                     f"{names}{followup.particle(again[-1], '은', '는')} 방금 했어. 저장할까?")]}
