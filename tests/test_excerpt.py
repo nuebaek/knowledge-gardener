@@ -116,3 +116,70 @@ def test_nothing_quotable_in_a_close_chunk_means_no_excerpt(monkeypatch):
     monkeypatch.setattr(index, "open_active", lambda user_id, embeddings: _Revision(hits))
     monkeypatch.setattr(chain, "build_embeddings", lambda *a, **k: None)
     assert chain.search_excerpt(1, "Transformers") == ("", "")
+
+
+# ---------------- 오너의 실제 색인으로 돌려본 결과(data/processed/*.md) ----------------
+
+# transformers.md의 실제 문단. 문장 끝에 HTML 앵커(<a name='why'></a>)가 붙은 채로 나갔다.
+REAL_TRANSFORMERS = (
+    "Transformers are highly\n"
+    "scalable and highly parallelizable, allowing for faster training, larger models, and better performance across vision\n"
+    "and language tasks. Transformers are beginning to replace RNNs and LSTMs and may soon replace convolutions as well.\n"
+    "\n"
+    "<a name='why'></a>\n"
+    "\n"
+    "### Why Transformers?\n"
+)
+REAL_SELF_ATTENTION = (
+    "While we explain the general attention layer above, the self-attention layer refers to the special case where similar to\n"
+    "the key and value vectors, the query vectors \\\\(Q\\\\) are also expressed as a linear transformation of the input vectors:\n"
+    "\\\\(Q = X W_q\\\\) where \\\\(W_q\\\\) is of shape \\\\(D_x \\times D_k\\\\). With this expression of query vectors as a linear\n"
+    "function of the inputs, the attention layer is self-contained. This is illustrated on the right of the figure above.\n"
+)
+
+
+def test_an_html_anchor_after_a_sentence_is_not_part_of_the_excerpt():
+    """실제 문장: "…replace convolutions as well. <a name='why'></a>" (transformers.md)."""
+    sentence, _ = ex.pick_excerpt([(REAL_TRANSFORMERS, "")], "Transformers", "definition")
+    assert "<" not in sentence and "name=" not in sentence
+    assert sentence.endswith("as well.")
+    assert sentence.startswith("Transformers are")
+
+
+def test_html_tags_are_stripped_like_markdown():
+    for html in ("<a name='why'></a>", "<br>", "<br/>", "<img src='a.png' alt='fig' />",
+                 "<div class='fig\n figcenter'>", "</div>", "<!-- note -->"):
+        assert ex.usable(html) == "", html
+    found = ex.sentences("The model reads <b>every</b> token<br>and compares all of them at once.")
+    assert found == ["The model reads every token and compares all of them at once."]
+    # 꺾쇠가 태그가 아닌 경우는 건드리지 않는다
+    assert ex.sentences("If a < b then c > d holds true for all of these cases.") == [
+        "If a < b then c > d holds true for all of these cases."]
+
+
+def test_a_sentence_with_a_formula_is_never_quoted():
+    """수식이 섞인 문장("…\\(Q = X W_q\\)…")은 읽을 수 없어서 인용하지 않고, 수식 없는 다음 문장을 쓴다."""
+    sentence, _ = ex.pick_excerpt([(REAL_SELF_ATTENTION, "")], "self-attention", "mechanism")
+    assert sentence == "With this expression of query vectors as a linear function of the inputs, the attention layer is self-contained."
+    assert "\\" not in sentence
+
+
+def test_a_definition_is_asked_with_the_sentence_that_defines():
+    """같은 청크에서도 정의에는 정의형 문장, 원리에는 동작을 말하는 문장이 고른다."""
+    chunk = (
+        "Transformers are beginning to replace RNNs and LSTMs and may soon replace convolutions as well. "
+        "A Transformer is a model that relates every token to every other token with attention. "
+        "Transformers are great for long input sequences since the attention calculation looks at all inputs."
+    )
+    definition, _ = ex.pick_excerpt([(chunk, "")], "Transformer", "definition")
+    mechanism, _ = ex.pick_excerpt([(chunk, "")], "Transformer", "mechanism")
+    assert definition.startswith("A Transformer is a model")
+    assert "since the attention calculation" in mechanism
+    assert definition != mechanism
+
+
+def test_korean_definition_forms_rank_first_for_definition():
+    chunk = ("셀프 어텐션을 쓰면 문장이 길어져도 학습이 빠르다. "
+             "셀프 어텐션이란 한 문장 안의 단어끼리 서로의 관계를 계산하는 방식이다.")
+    sentence, _ = ex.pick_excerpt([(chunk, "")], "셀프 어텐션", "definition")
+    assert "란" in sentence and "방식이다" in sentence

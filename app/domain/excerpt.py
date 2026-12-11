@@ -27,6 +27,11 @@ _QUOTE = re.compile(r"^\s*>+\s?")
 _LINK = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
 _URL = re.compile(r"https?://\S+|www\.\S+")
 _MARKS = re.compile(r"\*\*|__|~~|`+")
+# 마크다운 안의 HTML: 주석, 여는·닫는·자기닫는 태그(`<a name='why'></a>`, `<br>`, `<img src=… />`,
+# 여러 줄에 걸친 `<div class=…>`). `<` 뒤에 글자가 와야 태그다 — "a < b"는 건드리지 않는다.
+_HTML = re.compile(r"<!--.*?-->|</?[A-Za-z][^<>]*>", re.DOTALL)
+# 수식은 인용하지 않는다 — 문장 안에 있으면 그 문장을 버린다("y_j = \\sum …").
+_MATH = re.compile(r"\$\$|\$[^$\n]+\$|\\\(|\\\)|\\\[|\\\]|\\[A-Za-z]{2,}")
 _TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9]*|[0-9]+|[가-힣]+")
 _ABBREV = ("et al.", "e.g.", "i.e.", "vs.", "etc.", "Fig.", "fig.", "No.", "cf.")
 _HOLD = "\u0001"   # 약어 점을 문장 끝으로 오해하지 않게 잠깐 바꿔 두는 글자
@@ -36,7 +41,8 @@ _TERMINAL = re.compile(r"[.!?。…]$|(?:다|요|죠|음|함|임|니다|까)$")
 DIM_CUES: dict[str, tuple[str, ...]] = {
     "definition": ("이다", "란 ", "이란", "정의", "말한다", "의미", " is ", " are ", "refers", "introduced"),
     "mechanism": ("때문", "위해", "통해", "해서", "하여", "으로써", "따라", "because", " by ", "which",
-                  " via ", "through", " using ", "so that"),
+                  " via ", "through", " using ", "so that", " use ", " uses ", " pass ", "compute",
+                  "calculat", " apply", " applies", " derive", " enable", " allow", "multiplie"),
     "application": ("사용", "활용", "적용", "쓰인", "쓴다", "예를", "예시", " use", "application", "example"),
     "connection": ("비교", "반면", "달리", "차이", "보다", "대신", "unlike", "compared", "versus", "while "),
 }
@@ -69,7 +75,7 @@ def paragraphs(text: str, drop_prefix: str = "") -> list[str]:
 
     제목줄은 문단을 끊는다 — 안 그러면 제목 글자가 다음 문단 첫머리에 붙는다.
     """
-    text = text or ""
+    text = _HTML.sub("\n", text or "")   # 태그는 줄바꿈으로 — 태그만 있는 줄이 문단을 끊게 한다
     if drop_prefix and text.lstrip().startswith(drop_prefix):
         text = text.lstrip()[len(drop_prefix):]   # 색인이 청크 앞에 붙인 "h1 > h2" 머리글
     out, current, in_fence = [], [], False
@@ -102,7 +108,7 @@ def _split(paragraph: str) -> list[str]:
 
 
 def _is_sentence(text: str) -> bool:
-    if len(text) < SENTENCE_MIN or len(_TOKEN.findall(text)) < 3:
+    if len(text) < SENTENCE_MIN or len(_TOKEN.findall(text)) < 3 or _MATH.search(text):
         return False
     return bool(_TERMINAL.search(text)) or len(text) >= UNTERMINATED_MIN
 
@@ -152,6 +158,28 @@ def overlap(sentence: str, terms: Iterable[str]) -> int:
     return count
 
 
+# 정의형 문장 — "X is a …", "X refers to …", "X란 …", "X는 …이다". 이게 "X is beginning to replace …"
+# 같은 평서문보다 먼저 골라져야 정의를 묻는 질문에 자료를 보여주는 뜻이 있다.
+_DEF_STRONG = re.compile(
+    r"\b(?:is|are|was|were)\s+(?:a|an|the)\b|\brefers?\s+to\b|\bis\s+defined\s+as\b"
+    r"|\b(?:known|called|termed)\s+as\b|\bconsists?\s+of\b|이란|란\s|(?:은|는)\s[^.]{0,40}(?:이다|입니다|말한다)",
+    re.IGNORECASE)
+
+
+def cue_score(sentence: str, dim: str | None, terms: list[str]) -> int:
+    """물어본 차원에 이 문장이 얼마나 맞나(0~3). 겹침이 같을 때 고르는 기준이다."""
+    cues = DIM_CUES.get(dim or "", ())
+    padded = f" {sentence.lower()} "
+    score = 1 if any(c in padded for c in cues) else 0
+    if dim == "definition":
+        if _DEF_STRONG.search(sentence):
+            score += 1
+        words = [_norm(w) for w in _TOKEN.findall(sentence)][:4]
+        if any(t in w or w in t for t in terms for w in words if len(w) >= 2):
+            score += 1   # 주제가 문장의 주어 자리에 있다 — "Transformers are …"
+    return score
+
+
 def pick_excerpt(chunks: list[tuple[str, str]], topic: str, dim: str | None = None) -> tuple[str, int]:
     """(발췌 문장, 그 문장이 나온 청크의 순번). 쓸 만한 문장이 없으면 ("", -1).
 
@@ -160,15 +188,13 @@ def pick_excerpt(chunks: list[tuple[str, str]], topic: str, dim: str | None = No
     아무 문장이나 주제의 설명인 것은 아니다.
     """
     terms = topic_terms(topic)
-    cues = DIM_CUES.get(dim or "", ())
     best, best_key = ("", -1), None
     for rank, (text, prefix) in enumerate(chunks):
         for sentence in sentences(text, prefix):
             hits = overlap(sentence, terms)
             if terms and hits == 0:
                 continue
-            padded = f" {sentence.lower()} "
-            cue = 1 if any(c in padded for c in cues) else 0
+            cue = cue_score(sentence, dim, terms)
             # 겹침이 먼저, 차원 단서가 그다음, 길이가 알맞은 것, 순위가 앞선 것 순서.
             key = (hits, cue, len(sentence) <= EXCERPT_MAX, -rank, -len(sentence))
             if best_key is None or key > best_key:
