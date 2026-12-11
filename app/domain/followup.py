@@ -60,10 +60,11 @@ HINT_MAX = 24         # 2칸 힌트로 보여줄 발췌 길이 상한. 짧아야
 # 차원별 질문 틀. probe=열린 질문(1칸), narrow=조각 하나만 묻는 좁힌 질문(2칸),
 # nudge=내용 없는 답에 다시 청할 때의 짧은 한마디. LLM 문장이 검사를 통과하지 못하면
 # 이 표가 그대로 나간다 — 그래서 칸마다, 차원마다 다른 문장이어야 한다.
+EASY_NARROW = "한 문장으로만 말해볼래?"
 FRAMES: dict[str, dict[str, str]] = {
     "definition": {   # 해명(clarification)
         "probe": "네 말로 하면 그게 정확히 무슨 뜻이야?",
-        "narrow": "네가 쓴 말 중에서 그게 '무엇'인지 가리키는 단어 하나만 골라볼래?",
+        "narrow": "그게 어떤 걸 하는 건지 한 문장으로만 말해볼래?",
         "nudge": "그게 뭐야?",
     },
     "mechanism": {    # 근거·이유(reasons/evidence)
@@ -419,7 +420,10 @@ def _template(step: int, dim: str, *, quote: str = "", excerpt: str = "", source
     if step >= ASSERT_STEP:
         return assertion_question(excerpt, source, dim) if excerpt else ""
     if step == HINT_STEP:
-        return f'{hint_lead(excerpt, quote)}{FRAMES[dim]["narrow"]}'
+        lead = hint_lead(excerpt, quote)
+        if dim == "definition" and not lead:   # 짚을 말도 자료도 없으면 더 쉬운 질문으로
+            return EASY_NARROW
+        return f'{lead}{FRAMES[dim]["narrow"]}'
     lead = f'방금 "{quote}"{particle(quote, "이라고", "라고")} 했는데, ' if quote else ""
     return (f'{lead}{FRAMES[dim]["probe"]}' if lead
             else f"{topic} 얘기를 조금 더 해보자. {FRAMES[dim]['probe']}")

@@ -354,3 +354,17 @@ def test_a_polite_question_is_rejected_so_the_template_speaks_in_the_app_voice()
                    "관계를 계산한다는 게 무슨 뜻입니까?"):
         assert f.validate_question(polite, allowed_text="관계를 계산한다") == "존댓말", polite
     assert f.validate_question("관계를 계산한다는 게 정확히 무슨 뜻이야?", allowed_text="관계를 계산한다") is None
+
+
+def test_definition_step_two_narrows_with_one_sentence_not_a_word_pick():
+    """"단어 하나만 골라볼래?"는 모른다고 한 사람에게 기계적이었다(2026-12-11 RoPE)."""
+    assert "단어" not in f.FRAMES["definition"]["narrow"]
+    with_quote, _ = f.build_question(f.HINT_STEP, "definition", quote="회전으로 위치를 넣는",
+                                     learner_words="회전으로 위치를 넣는 거", topic="RoPE")
+    assert with_quote.startswith('네가 "회전으로 위치를') and with_quote.endswith(
+        "그게 어떤 걸 하는 건지 한 문장으로만 말해볼래?")
+    bare, _ = f.build_question(f.HINT_STEP, "definition", learner_words="", topic="RoPE")
+    assert bare == "한 문장으로만 말해볼래?"
+    # 다른 차원은 그대로
+    other, _ = f.build_question(f.HINT_STEP, "mechanism", topic="RoPE")
+    assert other == f.FRAMES["mechanism"]["narrow"]

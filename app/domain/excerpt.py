@@ -107,7 +107,26 @@ def _split(paragraph: str) -> list[str]:
     return [p.replace(_HOLD, ".").strip() for p in parts if p.strip()]
 
 
+# 제목에서 대문자로 안 쓰는 작은 말
+_SMALL = frozenset("a an and as at by for in of on or the to with vs via".split())
+TITLE_MAX_WORDS = 8
+
+
+def _is_title(text: str) -> bool:
+    """"Permutation Invariance of Self-Attention Layers." — 마침표만 붙은 영문 제목형 줄.
+
+    작은 말을 뺀 낱말이 거의 다 대문자로 시작하고 길지 않으면 문장이 아니라 제목이다.
+    "The Transformer is a model."처럼 소문자 동사가 섞이면 문장이다.
+    """
+    words = [w for w in re.findall(r"[A-Za-z][A-Za-z'-]*", text) if w.lower() not in _SMALL]
+    if re.search(r"[가-힣]", text) or len(words) < 2 or len(words) > TITLE_MAX_WORDS:
+        return False
+    return sum(w[0].isupper() for w in words) / len(words) >= 0.75
+
+
 def _is_sentence(text: str) -> bool:
+    if _is_title(text):
+        return False
     if len(text) < SENTENCE_MIN or len(_TOKEN.findall(text)) < 3 or _MATH.search(text):
         return False
     return bool(_TERMINAL.search(text)) or len(text) >= UNTERMINATED_MIN

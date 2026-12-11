@@ -183,3 +183,31 @@ def test_korean_definition_forms_rank_first_for_definition():
              "셀프 어텐션이란 한 문장 안의 단어끼리 서로의 관계를 계산하는 방식이다.")
     sentence, _ = ex.pick_excerpt([(chunk, "")], "셀프 어텐션", "definition")
     assert "란" in sentence and "방식이다" in sentence
+
+
+REAL_FIGCAPTION = (
+    "**Permutation Invariance.** It is worth noting that the self-attention layer is invariant to the order of the "
+    "input vectors: if we apply a permutation to the input vectors, the outputs will be permuted in exactly the "
+    "same way. This is illustrated in the following diagram.\n\n"
+    '<div class="fig figcenter fighighlight">\n'
+    '  <img src="/assets/att/permutation.png" width="55%">\n'
+    '  <div class="figcaption">Permutation Invariance of Self-Attention Layers.</div>\n'
+    "</div>\n"
+)
+
+
+def test_a_caption_that_is_only_a_title_with_a_period_is_not_a_sentence():
+    """data/processed/attention.md의 실제 그림 캡션이 3단계 발췌로 나왔다(2026-12-11)."""
+    assert "Permutation Invariance of Self-Attention Layers." not in ex.sentences(REAL_FIGCAPTION)
+    sentence, _ = ex.pick_excerpt([(REAL_FIGCAPTION, "")], "Permutation Invariance", "definition")
+    assert "figcaption" not in sentence and not sentence.startswith("Permutation Invariance of")
+    assert sentence.startswith("It is worth noting")
+
+
+def test_titles_are_dropped_but_real_sentences_stay():
+    for title in ("Attention Is All You Need.", "Positional Encoding of Input Vectors.", "Self-Attention Layers."):
+        assert not ex.sentences(title + " "), title
+    for real in ("The Transformer is a model that relies on attention.",
+                 "RoPE는 회전으로 위치 정보를 넣는 방법이다.",
+                 "Transformers are beginning to replace RNNs and LSTMs as well."):
+        assert ex.sentences(real), real
