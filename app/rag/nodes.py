@@ -359,6 +359,7 @@ def make_study_node(judge_llm, gen_llm, search_sources, search_excerpt=None):
             path = write_daily_note(**payload)
             return {
                 "awaiting_finalize": False,
+                "round_start": len(state["messages"]) + 1,
                 "saved_documents": [{"type": "dailynote", "file_name": path.name}],
                 "messages": [AIMessage(f"오늘 학습 정리 끝, {path.name}으로 저장했어요")],
             }
@@ -404,6 +405,7 @@ def make_study_node(judge_llm, gen_llm, search_sources, search_excerpt=None):
         if topic_rules.refuses_to_save(last_user_msg):
             # 저장하지 않는다. 세션을 비워 두면 다음에 새 주제를 말할 때 새 라운드가 열린다.
             return {"awaiting_finalize": False, "answered": [], "seedlings": [], "umbrella": "",
+                    "round_start": len(state["messages"]) + 1,   # 이 답 뒤의 말만 새 주제 추출에 쓴다
                     "messages": [AIMessage("알겠어, 저장 안 할게. 다른 주제로 이어가려면 말해줘.")]}
         messages = TOPIC_EXTRACT_PROMPT.invoke({"conversation": f"human: {last_user_msg}"}).to_messages()
         topics = topic_extractor.invoke(messages)

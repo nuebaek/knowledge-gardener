@@ -337,3 +337,20 @@ def test_a_closing_that_did_not_pass_never_opens_with_praise():
 ])
 def test_a_short_pointed_remark_after_the_material_is_meta_and_nothing_else(text, shown, kind):
     assert f.classify_reply(text, shown_material=shown) == kind
+
+
+def test_a_bare_no_to_a_follow_up_is_a_give_up_but_a_sentence_with_no_is_an_answer():
+    for reply in ("아니", "아뇨", "아니요", "아니.", "아니?"):
+        assert f.classify_reply(reply) == "give_up", reply
+    for reply in ("아니 그건 q랑 k를 내적하는 거야", "아니면 value를 더해", "아니라 attention 점수야"):
+        assert f.classify_reply(reply) != "give_up", reply
+
+
+def test_a_polite_question_is_rejected_so_the_template_speaks_in_the_app_voice():
+    for polite in ("방금 말한 관계를 계산한다는 게 정확히 뭔가요?",
+                   "관계를 계산한다는 게 정확히 무슨 뜻이에요?",
+                   "관계를 계산한다는 부분을 조금 더 설명해주실래요?",
+                   "관계를 계산한다는 건 어떻게 되는지 말씀해 보시겠어요?",
+                   "관계를 계산한다는 게 무슨 뜻입니까?"):
+        assert f.validate_question(polite, allowed_text="관계를 계산한다") == "존댓말", polite
+    assert f.validate_question("관계를 계산한다는 게 정확히 무슨 뜻이야?", allowed_text="관계를 계산한다") is None

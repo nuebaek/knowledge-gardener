@@ -135,3 +135,20 @@ def test_canonical_strips_what_clean_topics_would_strip():
     from app.domain.topics import canonical
     assert canonical("Rope에 대해 배웠어") == "Rope"
     assert canonical("RoPE") == "RoPE"
+
+
+def test_a_request_tail_is_not_part_of_the_topic_name():
+    """"Transformers에 대해 설명해줘"가 주제 이름 그대로 열렸다(2026-12-11)."""
+    from app.domain.topics import clean_topics
+    cases = {
+        "Transformers에 대해 설명해줘": "Transformers",
+        "RoPE 알려줘": "RoPE",
+        "Transformer가 뭐야?": "Transformer",
+        "어텐션이 뭔지 궁금해": "어텐션",
+        "RoPE에 대해서 설명해줄래": "RoPE",
+        "Rope에 대해 배웠어": "Rope",
+    }
+    for raw, name in cases.items():
+        assert clean_topics([raw]) == [name], raw
+    # 설명이 이름의 일부인 개념은 그대로
+    assert clean_topics(["설명 가능한 AI"]) == ["설명 가능한 AI"]

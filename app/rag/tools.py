@@ -87,7 +87,7 @@ def make_tools(llm=None, qa_graph=None):
         user to explain each topic in their own words.
         """
         said = learner_said(state)
-        conversation = retrospective_lines(state["messages"], said)
+        conversation = retrospective_lines(state["messages"][state.get("round_start") or 0:], said)
         messages = TOPIC_EXTRACT_PROMPT.invoke({"conversation": conversation}).to_messages()
         topics = topic_extractor.invoke(messages)
         # 추출 결과를 그대로 믿지 않는다 — 문장·설명 조각은 주제가 아니다. 전부 걸러지면

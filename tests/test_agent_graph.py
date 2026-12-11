@@ -330,3 +330,23 @@ def test_a_topic_the_learner_never_wrote_does_not_start_a_session(graph_env):
 
     assert graph.get_state({"configurable": {"thread_id": "t8"}}).values.get("pending") in (None, [])
     assert "파인튜닝" not in res.answer
+
+
+def test_a_new_round_extracts_topics_only_from_what_was_said_after_the_last_session(graph_env, monkeypatch):
+    """저장을 거절해 비운 라운드의 말("해시맵")이 다음 라운드 주제 추출에 다시 들어가면 안 된다."""
+    seen = []
+    original = _Structured.invoke
+    monkeypatch.setattr(_Structured, "invoke", lambda self, m: seen.append(str(m)) or original(self, m))
+    fake, graph = graph_env(topics=["해시맵"], verdicts=["explained"],
+                            tool_plan={"오늘": ("write_daily", {})})
+
+    converse(graph, "오늘 해시맵 공부했어", "t9")
+    converse(graph, "이 주제로 시작", "t9")
+    converse(graph, "변경 없는 층 재사용", "t9")            # 통과 → "저장할까요?"
+    refused = converse(graph, "아니", "t9")
+    assert "저장 안 할게" in refused.answer
+
+    seen.clear()
+    converse(graph, "오늘은 쿠버네티스를 배웠어", "t9")
+    assert seen and "쿠버네티스" in seen[-1]
+    assert "해시맵" not in seen[-1]

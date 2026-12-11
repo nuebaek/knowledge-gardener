@@ -123,6 +123,8 @@ EMPTY_REPLIES = frozenset("""
 META_MARKERS = ("설명했", "설명 했", "설명한거", "설명한 거", "말했잖", "말했어", "말했는데",
                 "방금 말", "아까 말", "했잖아", "했는데 방금", "말한건", "말한 건")
 # 포기 신호. 내용을 담은 긴 문장은 제외한다(그건 그냥 답이고 judge의 hedged가 잡는다).
+# 질문에 "아니" 한 마디만 온 것도 모른다는 뜻이다. 문장 안의 "아니"는 답의 일부라 통째로 같을 때만 본다.
+GIVE_UP_EXACT = frozenset("아니 아뇨 아니요 아니오 아니야 아냐".split())
 GIVE_UP_MARKERS = ("몰라", "모르겠", "모름", "기억 안", "기억안", "패스", "넘어가", "스킵")
 # 표지를 떼고 남은 말이 이보다 길면 내용이 있는 것이다 — 메타·포기 신호가 아니라 답이다.
 # "아까 말했잖아, q랑 k를 내적해서 점수를 내고…"는 앞머리만 메타고 뒤가 전부 새 설명이다.
@@ -278,6 +280,10 @@ def _is_concept_term(token: str) -> bool:
     return len(token) >= TERM_MIN_LEN and not token.endswith(VERBAL_TAIL)
 
 
+# "~인가요?/~할까요?/~세요?/~습니까?/~니까?" — 존댓말 끝맺음. 앱은 반말이라 섞이면 어색하다.
+HONORIFIC_END = re.compile(r"(?:요|세요|시나요|니까|니다)\s*\?$")
+
+
 def validate_question(text, *, allowed_text: str, asked: Iterable[str] = (),
                       protected_text: str = "") -> str | None:
     """통과면 None, 떨어지면 이유 문자열. 떨어진 문장은 쓰지 않고 템플릿으로 간다."""
@@ -288,6 +294,8 @@ def validate_question(text, *, allowed_text: str, asked: Iterable[str] = (),
         return f"길이({len(q)})"
     if q.count("?") != 1 or not q.endswith("?"):
         return "질문 하나로 끝나지 않음"
+    if HONORIFIC_END.search(q):
+        return "존댓말"   # 앱 말투는 반말이다
     if is_repeat(q, asked):
         return "이미 한 질문과 거의 같음"
     leaked = _reveals_new_term(q, allowed_text, protected_text)
@@ -548,6 +556,8 @@ def classify_reply(text: str, *, shown_material: bool = False) -> str:
         return "meta"
     if shown_material and is_pushback(raw):
         return "meta"
+    if stripped in GIVE_UP_EXACT:
+        return "give_up"
     if len(stripped) <= GIVE_UP_MAX_LEN and any(m in raw for m in GIVE_UP_MARKERS):
         return "give_up"
     return ""

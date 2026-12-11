@@ -26,6 +26,11 @@ TAIL_VERB = re.compile(
     r"\s*(?:에\s*대해(?:서)?(?:만|는|도)?|에\s*관해(?:서)?|을|를|은|는|이|가)?\s*"
     r"(?:배웠|배운|공부했|공부한|학습했|들었|봤|읽었|정리했|복습했|했)\S*$"
 )
+# "~에 대해 설명해줘/알려줘/뭐야/궁금해" — 배웠다는 선언이 아니라 요청 꼬리. 이름만 남긴다.
+TAIL_REQUEST = re.compile(
+    r"\s*(?:에\s*대해(?:서)?(?:만|는|도)?|에\s*관해(?:서)?|이란|란|은|는|이|가|을|를)?\s*"
+    r"(?:설명|알려|가르쳐|말해|정리해|뭐|뭔|무엇|무슨|궁금|이야기해|얘기해)\S*(?:\s*(?:줘|주세요|봐|볼래|야|이야)\S*)*[?!.]*$"
+)
 TAIL_ABOUT = re.compile(r"\s*(?:에\s*대해(?:서)?(?:만|는|도)?|에\s*관해(?:서)?)$")
 # 주제 이름 앞에 붙는 때 표현. "오늘 도커 공부했어" -> "도커".
 LEAD_PATTERN = re.compile(r"^(?:오늘|어제|그제|아까|방금|요즘|최근|이번\s*주|저번\s*주)\s*")
@@ -43,7 +48,7 @@ PREDICATE_END = re.compile(
 def _strip_tail(text: str) -> str:
     out = LEAD_PATTERN.sub("", text.strip().strip("\"'“”‘’.,!?")).strip()
     for _ in range(3):
-        stripped = TAIL_ABOUT.sub("", TAIL_VERB.sub("", out)).strip()
+        stripped = TAIL_ABOUT.sub("", TAIL_REQUEST.sub("", TAIL_VERB.sub("", out))).strip()
         if stripped == out:
             break
         out = stripped
