@@ -1,4 +1,5 @@
 from langchain_core.documents import Document
+from langchain_core.language_models.fake_chat_models import FakeListChatModel
 from langchain_core.messages import AIMessage
 
 from app.rag.chain import answer_document_question, build_bm25, bm25_search, hybrid_merge, rerank_docs
@@ -221,3 +222,49 @@ def test_build_llm_defaults_to_openrouter_with_exaone_fallback(monkeypatch):
     assert llm.openai_api_base == "https://openrouter.ai/api/v1"
     assert fb.model_name == "k-exaone_v2.5"
     assert fb_when_primary_exaone is None  # 같은 모델로 폴백하지 않는다
+
+
+# ---------------- 꼬리질문 문장 쓰기: 이 호출의 폴백은 템플릿이다 ----------------
+
+def test_a_slow_writer_gives_up_at_the_deadline_so_the_template_can_take_over(monkeypatch):
+    """느린 모델이 되묻기 턴을 붙잡지 못하게 한다.
+
+    RunnableConfig에는 timeout 키가 없어서 config로 넘긴 제한은 조용히 무시된다. 그 상태로
+    모델 폴백(평균 70초)까지 달려 있으면, 2초면 끝났어야 할 턴이 1분 넘게 멈춘다.
+    """
+    import time
+
+    from app.rag import chain
+    from app.domain import followup
+
+    monkeypatch.setattr(chain, "FOLLOWUP_TIMEOUT", 0.2)
+
+    class _Slow:
+        def invoke(self, messages, **kwargs):
+            time.sleep(5)
+            return AIMessage("이건 제때 오지 않는다")
+
+    write = chain.make_followup_writer(_Slow())
+    started = time.monotonic()
+    text, written_by = followup.build_question(
+        followup.PROBE_STEP, "mechanism", quote="관계성을 계산",
+        learner_words="셀프어텐션은 토큰 간 관계성을 계산한다", topic="셀프 어텐션", write=write)
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 2.0                                  # 5초짜리 호출을 기다리지 않는다
+    assert written_by == "llm_rejected"
+    assert text.endswith(followup.FRAMES["mechanism"]["probe"])
+
+
+def test_the_writer_has_no_model_fallback_only_the_template(monkeypatch):
+    """폴백 모델을 달면 느린 길(EXAONE)로 들어간다 — 여기서는 템플릿이 폴백이다."""
+    from app.rag import chain
+
+    monkeypatch.setattr(chain, "build_exaone_fallback_llm",
+                        lambda: (_ for _ in ()).throw(AssertionError("폴백 모델을 달면 안 된다")))
+
+    # 진짜 ChatModel이어야 폴백이 붙는 경로를 탄다 — 가짜 객체로는 검사가 헛돈다
+    llm = FakeListChatModel(responses=["그 관계성을 무엇으로 계산하는 거야?"])
+    write = chain.make_followup_writer(llm)   # 폴백 모델을 달려 하면 여기서 터진다
+    assert write(step=1, dim="mechanism", quote="", hint="", topic="셀프 어텐션",
+                 learner_words="관계성을 계산", asked=[]) == "그 관계성을 무엇으로 계산하는 거야?"

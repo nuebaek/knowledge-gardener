@@ -134,8 +134,9 @@ def test_같은_턴_재요청은_새_행을_만들지_않고_같은_행을_갱�
     assert _rows() == [("LoRA", "explained", 1, "어댑터만 학습하고 원래 가중치는 그대로 둬")]
 
 
-def test_꼬리질문_뒤의_답은_hinted로_기록된다(ledger):
-    state = {**_state(), "current_explanation": "앞 라운드 설명", "followups": 1}
+def test_힌트를_본_뒤의_답은_hinted로_기록된다(ledger):
+    """hinted = 힌트나 자료 발췌를 본 뒤의 답(2칸 이상). 열린 되묻기(1칸)는 힌트가 아니다."""
+    state = {**_state(), "current_explanation": "앞 라운드 설명", "ladder_step": 2}
     _node(_Judge(_rubric()))(state)
 
     row = attempts.get(1)
@@ -206,7 +207,7 @@ def test_그래프를_타면_실제_thread_id와_turn_id가_기록된다(ledger,
     graph = build_agent_graph(llm=fake, tools=make_tools(llm=fake, qa_graph=_FakeQAGraph()),
                              judge_llm=fake, search_sources=lambda topic: [])
 
-    converse(graph, "오늘 도커 공부했어", "thread-abc")
+    converse(graph, "오늘 도커 공부했어. 레이어 캐시, bind-mount, 네트워크", "thread-abc")
     converse(graph, "이 주제로 시작", "thread-abc")
     converse(graph, "변경 없는 층을 재사용해서 빌드가 빨라져", "thread-abc")
 

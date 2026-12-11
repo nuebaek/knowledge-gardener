@@ -59,7 +59,7 @@ async def _rejudge(job: dict) -> None:
     observation = await asyncio.to_thread(
         observe_turn, build_llm(reasoning=False), topic, wording, "", wording, required,
     )
-    result = decide(observation, rubric.MAX_FOLLOWUPS, topic, None, wording,
+    result = decide(observation, rubric.MAX_FOLLOWUPS, topic, None, wording,  # 마지막 칸 = 되묻지 않음
                     rule_version=row["rule_version"])
     attempts.finish(attempt_id, observation=observation, result=result)
     logger.info("attempt %s 재판정 완료 — verdict=%s passed=%s",

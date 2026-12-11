@@ -19,14 +19,15 @@ def _r(depth=(2, 2, 0, 0), hedged=False, skipped=False, on_topic=True, evidence=
     )
 
 
-def _decide(r, followups=0, next_topic="dropout", explanation="", required_dims=None,
-            rule_version=rubric.DEFAULT_RULE_VERSION):
-    return decide(r, followups, "pooling", next_topic, explanation,
-                  required_dims=required_dims, rule_version=rule_version)
+def _decide(r, ladder_step=0, next_topic="dropout", explanation="", required_dims=None,
+            rule_version=rubric.DEFAULT_RULE_VERSION, **kw):
+    return decide(r, ladder_step, "pooling", next_topic, explanation,
+                  required_dims=required_dims, rule_version=rule_version, **kw)
 
 
 def test_defaults_match_design():
-    assert PASS_DEPTH == 4 and MAX_FOLLOWUPS == 2
+    # 꼬리질문 상한 = 사다리 칸 수(열린 되묻기 · 힌트+좁힌 질문 · 자료 발췌)
+    assert PASS_DEPTH == 4 and MAX_FOLLOWUPS == 3
 
 
 def test_deep_confident_explanation_passes_and_asks_next_topic():
@@ -45,22 +46,24 @@ def test_rule2_blocks_what_rule1_passed_on_the_same_observation():
     assert _decide(r, rule_version=1).passed is True
     t = _decide(r, rule_version=2)
     assert t.passed is False and t.stay_on_topic is True
-    assert rubric.FOLLOW_UP_ASK["mechanism"] in t.next_question
+    assert (t.next_step, t.next_dim) == (1, "mechanism")  # 원리를 겨눈 첫 되묻기
 
 
-def test_follow_up_targets_weakest_dim_and_quotes_users_own_words():
+def test_follow_up_targets_weakest_dim_but_leaves_the_sentence_to_the_writer():
+    """판정은 "몇 칸·어느 차원"까지만 정한다 — 문장은 자료 발췌·LLM이 필요해 followup이 쓴다."""
     t = _decide(_r(depth=(2, 0, 1, 0), evidence=("최댓값만 남겨", "", "conv 뒤에", "")),
                 explanation="max pooling은 영역에서 최댓값만 남겨. conv 뒤에 붙여.")
     assert t.stay_on_topic is True
-    assert t.next_question.startswith('방금 "최댓값만 남겨"라고 했는데,')   # 가장 높은 항목의 원문 인용
-    assert "왜, 어떻게" in t.next_question                                  # 동점(0) 중 원리를 먼저
+    assert (t.next_step, t.next_dim) == (1, "mechanism")   # 동점(0) 중 원리를 먼저
+    assert t.next_question is None
 
 
 def test_invented_quote_is_dropped():
     """설명에 없는 인용은 쓰지 않는다 — LLM이 지어낸 말이 사용자 말처럼 되돌아가는 걸 막는다."""
-    t = _decide(_r(depth=(1, 0, 0, 0), evidence=("평균값을 쓴다", "", "", "")), explanation="최댓값만 남겨")
-    assert "평균값" not in t.next_question
-    assert t.next_question.startswith("pooling 얘기를 조금 더 해보자.")
+    assert rubric.verified_quote({"definition": "평균값을 쓴다"}, {"definition": 1},
+                                 "최댓값만 남겨") is None
+    assert rubric.verified_quote({"definition": "최댓값만"}, {"definition": 1},
+                                 "최댓값만 남겨") == "최댓값만"
 
 
 def test_off_topic_explanation_is_asked_again_even_if_scored_deep():
@@ -71,7 +74,7 @@ def test_off_topic_explanation_is_asked_again_even_if_scored_deep():
 
 
 def test_follow_up_cap_records_shallow_confident_answer_as_seedling():
-    t = _decide(_r(depth=(1, 0, 1, 0)), followups=MAX_FOLLOWUPS)
+    t = _decide(_r(depth=(1, 0, 1, 0)), ladder_step=MAX_FOLLOWUPS)
     assert t.stay_on_topic is False
     assert t.verdict == "explained"      # 태도 라벨은 그대로(평가 호환)
     assert t.outcome == "partial"        # 기록은 🌱
@@ -85,9 +88,16 @@ def test_hedged_is_partial_regardless_of_depth():
     assert t.weak == []                  # 다 2점이면 약한 항목 없음
 
 
-def test_skip_moves_on_without_follow_up():
+def test_skip_goes_to_the_hint_step_instead_of_moving_on():
+    """"몰라"는 바로 넘기지 않는다 — 못 꺼낸 지점을 표시한 직후가 자료를 보기 가장 좋은 때다."""
     t = _decide(_r(skipped=True))
+    assert (t.verdict, t.passed, t.next_step) == ("skip", False, 2)
+
+
+def test_skip_at_the_last_step_moves_on():
+    t = _decide(_r(skipped=True), ladder_step=MAX_FOLLOWUPS)
     assert (t.verdict, t.stay_on_topic, t.passed) == ("skip", False, False)
+    assert "dropout" in t.next_question
 
 
 def test_last_topic_has_no_next_question():
@@ -228,3 +238,20 @@ def test_every_recall_template_declares_known_dims():
         assert variants and all("{topic}" in v for v in variants), name
         assert rubric.recall_question("어떤 주제", name)[1] == dims
 
+
+
+def test_a_give_up_is_not_turned_into_the_off_topic_re_ask():
+    """포기한 사람에게 "다시 설명해볼래?"는 같은 질문을 또 하는 것이다 — 사다리를 내려간다."""
+    result = rubric.decide(2, {d: 0 for d in rubric.DIMS}, ["definition", "mechanism"], True,
+                           skipped=True, on_topic=False, ladder_step=2, topic="RoPE",
+                           next_topic="ALiBi")
+    assert result.next_question is None
+    assert result.next_step == 3
+    assert result.verdict == "skip"
+
+
+def test_the_off_topic_re_ask_does_not_use_up_a_ladder_rung():
+    result = rubric.decide(2, {d: 0 for d in rubric.DIMS}, ["definition", "mechanism"], False,
+                           on_topic=False, ladder_step=1, topic="RoPE", next_topic="ALiBi")
+    assert result.next_question == rubric.OFF_TOPIC_ASK.format(topic="RoPE")
+    assert result.next_step == 1          # 그 칸의 질문은 아직 하지 않았다

@@ -115,10 +115,12 @@ def graph_env(isolated_writer, monkeypatch):
     def _fake_search(topic):
         return [f"data/processed/{topic}.md"]
 
-    def _build(**kwargs):
+    def _build(excerpt=("", ""), **kwargs):
+        # 2칸 힌트·3칸 발췌가 읽는 자료. 기본값은 "자료에 해당 대목이 없다".
         fake = FakeLLM(**kwargs)
         tools = make_tools(llm=fake, qa_graph=_FakeQAGraph())
-        return fake, build_agent_graph(llm=fake, tools=tools, search_sources=_fake_search, judge_llm=fake)
+        return fake, build_agent_graph(llm=fake, tools=tools, search_sources=_fake_search,
+                                       judge_llm=fake, search_excerpt_fn=lambda topic, dim=None: excerpt)
 
     return _build
 
@@ -131,7 +133,7 @@ def test_session_start_asks_for_topic_confirmation_first(graph_env):
     fake, graph = graph_env(topics=["레이어 캐시", "bind-mount"],
                             tool_plan={"오늘": ("write_daily", {})})
 
-    res = converse(graph, "오늘 도커 공부했어", "t1")
+    res = converse(graph, "오늘 도커 공부했어. 레이어 캐시, bind-mount, 네트워크", "t1")
 
     assert res.awaiting_topic_confirm is True
     assert res.topics == ["레이어 캐시", "bind-mount"]
@@ -145,7 +147,7 @@ def test_session_start_delivers_recall_question_verbatim(graph_env):
     fake, graph = graph_env(topics=["레이어 캐시", "bind-mount"],
                             tool_plan={"오늘": ("write_daily", {})})
 
-    converse(graph, "오늘 도커 공부했어", "t1")
+    converse(graph, "오늘 도커 공부했어. 레이어 캐시, bind-mount, 네트워크", "t1")
     res = converse(graph, "이 주제로 시작", "t1")
 
     question, dims = recall_question("레이어 캐시")
@@ -163,7 +165,7 @@ def test_session_start_respects_deselected_topics(graph_env):
     fake, graph = graph_env(topics=["레이어 캐시", "bind-mount", "네트워크"],
                             tool_plan={"오늘": ("write_daily", {})})
 
-    converse(graph, "오늘 도커 공부했어", "t1b")
+    converse(graph, "오늘 도커 공부했어. 레이어 캐시, bind-mount, 네트워크", "t1b")
     res = converse(graph, "이 주제로 시작", "t1b", selected_topics=["bind-mount", "네트워크"])
 
     assert res.answer == recall_question("bind-mount")[0]  # 제외된 "레이어 캐시"는 묻지 않는다
@@ -181,7 +183,7 @@ def test_session_completes_and_reports_exactly_one_saved_document(graph_env):
                             tool_plan={"오늘": ("write_daily", {})},
                             confirm_topics=[])
 
-    converse(graph, "오늘 도커 공부했어", "t2")
+    converse(graph, "오늘 도커 공부했어. 레이어 캐시, bind-mount, 네트워크", "t2")
     converse(graph, "이 주제로 시작", "t2")
     mid = converse(graph, "변경 없는 층을 재사용해서 빌드가 빨라져", "t2")
     assert "bind-mount" in mid.answer              # 두 번째 토픽으로 넘어간다
@@ -189,7 +191,7 @@ def test_session_completes_and_reports_exactly_one_saved_document(graph_env):
 
     confirm = converse(graph, "호스트 디렉터리를 컨테이너에 그대로 붙이는 것", "t2")
     assert confirm.saved_documents == []            # 아직 안 저장됨 — 확인부터 물어봄
-    assert confirm.answer == FINALIZE_CONFIRM_MESSAGE
+    assert confirm.answer.endswith(FINALIZE_CONFIRM_MESSAGE)  # 앞에 한 줄 피드백이 붙는다
 
     last = converse(graph, "아니 없어", "t2")
 
@@ -213,10 +215,10 @@ def test_finalize_confirmation_with_more_topics_resumes_session(graph_env):
                             tool_plan={"오늘": ("write_daily", {})},
                             confirm_topics=["쿠버네티스"])
 
-    converse(graph, "오늘 도커 공부했어", "t5")
+    converse(graph, "오늘 도커 공부했어. 레이어 캐시, bind-mount, 네트워크", "t5")
     converse(graph, "이 주제로 시작", "t5")
     confirm = converse(graph, "변경 없는 층 재사용", "t5")
-    assert confirm.answer == FINALIZE_CONFIRM_MESSAGE
+    assert confirm.answer.endswith(FINALIZE_CONFIRM_MESSAGE)  # 앞에 한 줄 피드백이 붙는다
     assert confirm.saved_documents == []
 
     resumed = converse(graph, "쿠버네티스도 좀 봤어", "t5")
@@ -236,16 +238,22 @@ def test_all_skip_session_keeps_every_topic_as_seedling(graph_env, isolated_writ
                             tool_plan={"오늘": ("write_daily", {})},
                             confirm_topics=[])
 
-    converse(graph, "오늘 도커 공부했어", "t3")
+    converse(graph, "오늘 도커 공부했어. 레이어 캐시, bind-mount, 네트워크", "t3")
     converse(graph, "이 주제로 시작", "t3")
-    skip1 = converse(graph, "모르겠어", "t3")
-    skip2 = converse(graph, "이것도 패스", "t3")  # 마지막 토픽 skip → "정리할까요?" 확인 질문
+    # "모르겠어"는 바로 넘기지 않고 힌트 칸으로 간다. 자료에 해당 대목이 없으니 그 다음
+    # 칸에서 없다고 말하고 🌱로 넘긴다 — 토픽마다 두 번 묻고 끝난다.
+    hint1 = converse(graph, "모르겠어", "t3")
+    skip1 = converse(graph, "그래도 모르겠어", "t3")
+    hint2 = converse(graph, "이것도 패스", "t3")
+    skip2 = converse(graph, "그것도 모르겠어", "t3")  # 마지막 토픽 → "정리할까요?" 확인 질문
     last = converse(graph, "아니 없어", "t3")  # 확인에 "없다"고 답해야 실제로 저장됨
 
+    assert hint1.recall == [] and hint2.recall == []   # 아직 주제를 닫지 않았다
     # 문서로 저장되기 전에도, 패스한 그 턴의 응답에 바로 "다시 꺼내볼 것"이 실려야
     # 채팅 화면에서 finalize를 기다리지 않고 인라인으로 보여줄 수 있다.
     assert skip1.recall == ["레이어 캐시"]
     assert skip2.recall == ["bind-mount"]
+    assert "자료에도 없네" in skip1.answer   # 지어낸 발췌 대신 없다고 말한다
     assert last.recall == []  # 확인 질문 답변 턴엔 새로 seedling된 게 없음
 
     state = graph.get_state({"configurable": {"thread_id": "t3"}}).values
@@ -264,14 +272,14 @@ def test_answered_topic_is_not_asked_again(graph_env):
                             verdicts=["explained", "explained"],
                             tool_plan={"오늘": ("write_daily", {})})
 
-    converse(graph, "오늘 도커 공부했어", "t4")
+    converse(graph, "오늘 도커 공부했어. 레이어 캐시, bind-mount, 네트워크", "t4")
     first = converse(graph, "이 주제로 시작", "t4")
     second = converse(graph, "변경 없는 층 재사용", "t4")
     last = converse(graph, "호스트 디렉터리 연결", "t4")
 
     assert first.answer == recall_question("레이어 캐시")[0]
     assert "bind-mount" in second.answer and "레이어 캐시" not in second.answer
-    assert last.answer == FINALIZE_CONFIRM_MESSAGE  # 다 다뤘으면 다시 묻지 않고 마무리 확인
+    assert last.answer.endswith(FINALIZE_CONFIRM_MESSAGE)  # 다 다뤘으면 다시 묻지 않고 마무리 확인
 
 
 # ---------------- 저장/비저장 툴의 응답 형태 ----------------
@@ -312,3 +320,33 @@ def test_topicless_start_falls_back_to_agent_without_opening_a_session(graph_env
     assert graph.get_state({"configurable": {"thread_id": "t7"}}).values.get("pending") in (None, [])
     assert res.saved_documents == []
     assert res.answer == "정리해서 알려줄게요"  # ToolMessage가 아니라 agent 발화로 마무리
+
+
+def test_a_topic_the_learner_never_wrote_does_not_start_a_session(graph_env):
+    """추출기가 지어낸 주제("파인튜닝")로 세션을 열지 않는다 — 학습자 말에 있는 것만 주제가 된다."""
+    _, graph = graph_env(topics=["파인튜닝"], tool_plan={"오늘": ("write_daily", {})})
+
+    res = converse(graph, "오늘 Transformers 공부했어", "t8")
+
+    assert graph.get_state({"configurable": {"thread_id": "t8"}}).values.get("pending") in (None, [])
+    assert "파인튜닝" not in res.answer
+
+
+def test_a_new_round_extracts_topics_only_from_what_was_said_after_the_last_session(graph_env, monkeypatch):
+    """저장을 거절해 비운 라운드의 말("해시맵")이 다음 라운드 주제 추출에 다시 들어가면 안 된다."""
+    seen = []
+    original = _Structured.invoke
+    monkeypatch.setattr(_Structured, "invoke", lambda self, m: seen.append(str(m)) or original(self, m))
+    fake, graph = graph_env(topics=["해시맵"], verdicts=["explained"],
+                            tool_plan={"오늘": ("write_daily", {})})
+
+    converse(graph, "오늘 해시맵 공부했어", "t9")
+    converse(graph, "이 주제로 시작", "t9")
+    converse(graph, "변경 없는 층 재사용", "t9")            # 통과 → "저장할까요?"
+    refused = converse(graph, "아니", "t9")
+    assert "저장 안 할게" in refused.answer
+
+    seen.clear()
+    converse(graph, "오늘은 쿠버네티스를 배웠어", "t9")
+    assert seen and "쿠버네티스" in seen[-1]
+    assert "해시맵" not in seen[-1]

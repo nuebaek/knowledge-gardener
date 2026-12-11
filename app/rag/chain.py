@@ -1,7 +1,9 @@
+import contextvars
 import functools
 import logging
 import os
 import re
+import threading
 import time
 from functools import lru_cache
 
@@ -19,8 +21,11 @@ from rank_bm25 import BM25Okapi
 
 from app.core import catalog, telemetry
 from app.core.paths import CHROMA_DIR, PROJECT_ROOT
+from app.domain import excerpt as excerpt_text
 from app.domain import rubric
-from app.rag.prompts import DOC_QA_PROMPT, TURN_PROMPT, format_doc_chat_history
+from app.rag.prompts import (
+    DOC_QA_PROMPT, FOLLOWUP_WRITE_PROMPT, TURN_PROMPT, format_doc_chat_history,
+)
 from app.schemas.rag import RubricObservation, RubricResult, TurnResult
 
 load_dotenv()
@@ -39,13 +44,13 @@ DIMS = rubric.DIMS
 PASS_DEPTH = rubric.PASS_DEPTH
 MAX_FOLLOWUPS = rubric.MAX_FOLLOWUPS
 RULE_VERSION = rubric.DEFAULT_RULE_VERSION  # 제품 기본 = 2 (요구 차원 모두 2점)
-follow_up_question = rubric.follow_up_question
 next_topic_question = rubric.next_topic_question
 recall_question = rubric.recall_question
 
 
-def decide(r: RubricResult, followups: int, topic: str, next_topic: str | None,
-           explanation: str = "", required_dims=None, rule_version: int = rubric.DEFAULT_RULE_VERSION):
+def decide(r: RubricResult, ladder_step: int, topic: str, next_topic: str | None,
+           explanation: str = "", required_dims=None, rule_version: int = rubric.DEFAULT_RULE_VERSION,
+           *, skipped: bool = False, last_dim: str | None = None, assisted: bool = False):
     """judge 관찰값 → 판정. 규칙 자체는 domain.rubric.decide가 가진다.
 
     요구 차원이 이미 붙은 관찰(RubricObservation)을 그대로 받을 수 있다 — 저장된
@@ -54,8 +59,9 @@ def decide(r: RubricResult, followups: int, topic: str, next_topic: str | None,
     obs = r if isinstance(r, RubricObservation) else RubricObservation.of(r, required_dims)
     return rubric.decide(
         rule_version, obs.scores(), obs.required_dims, obs.hedged,
-        skipped=obs.skipped, on_topic=obs.on_topic, followups=followups,
+        skipped=obs.skipped or skipped, on_topic=obs.on_topic, ladder_step=ladder_step,
         topic=topic, next_topic=next_topic, evidence=obs.evidence(), explanation=explanation,
+        last_dim=last_dim, assisted=assisted,
     )
 
 
@@ -77,12 +83,12 @@ def observe_turn(llm, topic, message, conversation, explanation=None,
     return RubricObservation.of(judge.invoke(messages), required_dims)
 
 
-def study_turn(llm, topic, next_topic, message, conversation, explanation=None, followups=0,
+def study_turn(llm, topic, next_topic, message, conversation, explanation=None, ladder_step=0,
                required_dims=None, rule_version: int = rubric.DEFAULT_RULE_VERSION) -> TurnResult:
     """관찰 + 판정을 한 번에 — 저장이 필요 없는 호출부(평가 스크립트 등)용."""
     explanation = explanation or message
     obs = observe_turn(llm, topic, message, conversation, explanation, required_dims)
-    return decide(obs, followups, topic, next_topic, explanation, rule_version=rule_version)
+    return decide(obs, ladder_step, topic, next_topic, explanation, rule_version=rule_version)
 
 
 @lru_cache(maxsize=1)
@@ -251,6 +257,92 @@ def search_source_paths(user_id: int, query: str, k: int = TOP_K) -> list[str]:
     if revision is None:
         return []
     return _extract_sources(revision.vectorstore.similarity_search(query, k=k))
+
+
+def search_excerpt(user_id: int, query: str, dim: str | None = None) -> tuple[str, str]:
+    """그 사용자의 자료에서 이 주제를 가장 잘 말하는 한 문장과 그 문서 경로. 없으면 ("", "").
+
+    2칸의 힌트와 3칸의 발췌는 둘 다 **학습자가 올린 자료**에서만 나온다. 모델이 아는 지식을
+    힌트로 쓰면 검증하지 않은 사실을 알려주는 것이고, 그건 이 제품이 하지 않는 일이다.
+
+    청크 하나의 첫머리를 그대로 쓰지 않는다 — 제목줄·링크 문법이 그대로 나간다. 가까운 청크
+    몇 개에서 마크다운을 걷어내고, 남은 문장 중 주제어와 가장 겹치는 문장을 고른다
+    (`domain.excerpt`). 쓸 만한 문장이 없으면 발췌가 없는 것으로 친다.
+    """
+    from app.core import index  # 순환 import 방지
+
+    revision = index.open_active(user_id, build_embeddings())
+    if revision is None:
+        return "", ""
+    hits = revision.vectorstore.similarity_search_with_relevance_scores(query, k=EXCERPT_CHUNKS)
+    close = [doc for doc, score in hits if score > RELEVANCE_THRESHOLD]
+    if not close:
+        return "", ""   # 가까운 대목이 없으면 지어내지 않는다 — 없다고 말하고 🌱로 남긴다
+    sentence, rank = excerpt_text.pick_excerpt(
+        [(d.page_content, section_path(d.metadata)) for d in close], query, dim)
+    if not sentence:
+        return "", ""
+    # 출처는 청크 메타데이터의 `source`(카탈로그 source_path와 같은 상대경로)다. 예전에는
+    # 없는 키 `source_path`를 읽다가 늘 "자료"로 떨어졌다.
+    return sentence, (close[rank].metadata or {}).get("source", "")
+
+
+EXCERPT_CHUNKS = 3
+
+
+FOLLOWUP_TIMEOUT = float(os.getenv("FOLLOWUP_TIMEOUT", "2.0"))
+
+
+def call_with_deadline(fn, seconds: float):
+    """fn()을 seconds 안에 못 받으면 TimeoutError. 포기한 호출은 daemon 스레드에 남겨 둔다.
+
+    RunnableConfig에는 timeout 키가 없다(tags·metadata·callbacks·run_name·max_concurrency·
+    recursion_limit·configurable·run_id뿐) — config로 넘기면 조용히 무시된다. 모델마다
+    시간 제한을 넣는 방법이 다르고 테스트의 가짜 모델에는 아예 없으니, 호출 쪽에서 센다.
+    """
+    box: dict = {}
+
+    def run():
+        try:
+            box["value"] = fn()
+        except BaseException as exc:  # noqa: BLE001 — 그대로 호출부로 올린다
+            box["error"] = exc
+
+    worker = threading.Thread(target=run, daemon=True, name="followup-writer")
+    worker.start()
+    worker.join(seconds)
+    if worker.is_alive():
+        raise TimeoutError(f"{seconds}초 안에 응답이 없다")
+    if "error" in box:
+        raise box["error"]
+    return box.get("value")
+
+
+def make_followup_writer(llm):
+    """followup.build_question에 넘길 "문장 한 개 써주는 함수". 실패·지연은 호출부에서 템플릿으로.
+
+    판정 호출에 합치지 않고 따로 부른다: 질문을 쓸지 말지가 판정 결과에 달려 있어 합치면
+    넘어가는 턴에서도 쓰이지 않을 문장을 매번 만들게 되고, 무엇보다 같은 호출에서 채점까지
+    시키면 채점이 흔들린다(판정 프롬프트는 52건 사람 라벨로 맞춰 둔 것이라 건드리지 않는다).
+
+    **모델 폴백을 달지 않는다**(fallback=[]). 이 호출의 폴백은 템플릿이기 때문이다. 폴백
+    모델을 달면 주 모델이 느릴 때 평균 70초짜리 길로 들어가, 2초면 끝났어야 할 되묻기 턴이
+    그만큼 멈춘다 — 사용자에게는 템플릿 질문 하나가 1분 넘게 기다리는 것보다 낫다.
+    계측은 그대로 둔다(apply_fallback을 통과하는 호출만 관측에 남는다).
+    추론은 꺼진 모델을 받는다(graph가 fast_llm을 넘긴다) — 문장 한 줄에 추론은 낭비다.
+    """
+    writer = apply_fallback(llm, fallback=[])
+
+    def write(*, step, dim, quote, hint, topic, learner_words, asked):
+        messages = FOLLOWUP_WRITE_PROMPT.invoke({
+            "topic": topic, "step": step, "dim": dim, "hint": hint or "(없음)",
+            "learner_words": learner_words, "asked": "\n".join(asked) or "(없음)",
+        }).to_messages()
+        reply = call_with_deadline(lambda: writer.invoke(messages), FOLLOWUP_TIMEOUT)
+        text = getattr(reply, "content", reply)
+        return text if isinstance(text, str) else ""
+
+    return write
 
 
 def _provider() -> str:
