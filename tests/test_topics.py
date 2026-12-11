@@ -84,3 +84,29 @@ def test_a_concept_name_that_ends_like_a_predicate_syllable_survives():
 def test_overlap_counts_whole_words_not_prefixes_across_a_space():
     from app.domain.topics import _overlap
     assert _overlap("각도", "각 도형을 본다") == 0.0
+
+
+# ---------------- 추출기가 지어낸 주제 ----------------
+
+def test_a_topic_must_appear_in_what_the_learner_wrote():
+    from app.domain.topics import grounded
+    said = "Transformers에 대해 설명해줘"
+    assert grounded(["파인튜닝"], said) == []                    # 지어낸 주제
+    assert grounded(["RoPE", "Transformers"], said) == ["Transformers"]
+    assert grounded([], said) == []
+
+
+def test_grounding_ignores_case_spacing_and_hyphens_but_does_not_translate():
+    from app.domain.topics import grounded
+    assert grounded(["셀프 어텐션"], "셀프어텐션 공부했어") == ["셀프 어텐션"]
+    assert grounded(["Self-Attention"], "self attention이 재밌었어") == ["Self-Attention"]
+    assert grounded(["multi-head attention"], "오늘 MultiHead Attention 봤어") == ["multi-head attention"]
+    assert grounded(["Transformers"], "transformer 봤어") == ["Transformers"]    # 영문 복수형
+    # 한영 표기 차이는 맞추지 않는다 — 놓치는 쪽이 지어내는 쪽보다 낫다
+    assert grounded(["트랜스포머"], "Transformer 봤어") == []
+
+
+def test_mentioned_finds_a_finished_topic_in_the_learners_words():
+    from app.domain.topics import mentioned
+    assert mentioned(["Transformers", "RoPE"], "Transformers에 대해 설명해줘") == ["Transformers"]
+    assert mentioned(["Transformers"], "응 저장해줘") == []

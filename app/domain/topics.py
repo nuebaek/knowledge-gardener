@@ -91,3 +91,37 @@ def clean_topics(candidates, learner_text: str = "") -> list[str]:
             continue
         kept.append(topic)
     return kept
+
+
+def _key(text: str) -> str:
+    """대소문자·띄어쓰기·하이픈·기호를 무시하고 비교하는 키."""
+    return re.sub(r"[^0-9a-z가-힣]", "", (text or "").lower())
+
+
+def in_text(topic: str, text: str) -> bool:
+    """이 이름이 text 안에 있나. 영문 복수형("Transformers" ↔ "Transformer")은 같은 말로 본다."""
+    key, haystack = _key(topic), _key(text)
+    if not key:
+        return False
+    return key in haystack or (len(key) > 3 and key.endswith("s") and key[:-1] in haystack)
+
+
+def grounded(candidates, learner_text: str) -> list[str]:
+    """학습자가 **실제로 쓴 말** 안에 있는 주제만 남긴다.
+
+    추출기는 LLM이라 말하지 않은 주제를 지어낸다 — "Transformers에 대해 설명해줘" 한 줄에서
+    "파인튜닝"이나 "RoPE"가 나온다(2026-12-11 오너 로컬 테스트, 같은 입력을 세 번 돌려 한 번 재현).
+    지어낸 주제는 그 사용자가 공부하지 않은 것을 "기억나는 대로 설명해줄래?"라고 묻는다.
+    한영 표기 차이("트랜스포머" ↔ "Transformer")는 맞추지 않는다 — 놓치는 쪽이 지어내는 쪽보다 낫다.
+    """
+    return [t for t in candidates or () if in_text(t, learner_text)]
+
+
+def mentioned(topics, text: str) -> list[str]:
+    """text에서 언급된 이미 끝낸 주제들(순서는 topics 그대로)."""
+    return [t for t in topics if in_text(t, text)]
+
+
+def same_topic(a: str, b: str) -> bool:
+    """같은 주제를 가리키나 — 철자(대소문자·띄어쓰기·하이픈·영문 복수형)만 다른 것까지."""
+    return in_text(a, b) or in_text(b, a)

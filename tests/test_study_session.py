@@ -319,3 +319,53 @@ def test_daily_note_shows_weak_dims_of_seedling_in_korean():
     note = serialize_for_daily_note(state)
     assert "- Docker: 이미지로 배포" in note
     assert "약한 부분: 원리, 연결" in note
+
+
+# --- 마무리 질문 뒤 이미 끝낸 주제를 다시 말했을 때 (2026-12-11 오너 로컬 테스트) -------
+
+def _transformers_done_state(reply: str):
+    return {
+        "messages": [
+            HumanMessage("Transformers에 대해 설명해줘"),
+            AIMessage(FINALIZE_CONFIRM_MESSAGE),
+            HumanMessage(reply),
+        ],
+        "pending": [],
+        "answered": [],
+        "seedlings": [{"topic": "Transformers", "user_wording": "selfattention으로 단어간 관계를 계산"}],
+        "umbrella": "",
+    }
+
+
+def test_an_invented_topic_does_not_open_a_new_round(tmp_path, monkeypatch):
+    """"Transformers에 대해 설명해줘"에서 추출기가 "파인튜닝"을 지어냈고, 봇은 파인튜닝을 물었다."""
+    saved = []
+    monkeypatch.setattr("app.rag.nodes.save_raw_session", lambda **kw: saved.append(kw) or tmp_path / "raw.md")
+    monkeypatch.setattr("app.rag.nodes.write_daily_note", lambda **kw: saved.append(kw) or tmp_path / "n.md")
+
+    for extracted in (["파인튜닝"], ["파인튜닝", "Transformers"], ["Transformers"],
+                      ["Transformer"], ["transformers"], []):   # 철자만 다른 것도 같은 주제
+        node = _confirm_finalize_node_with(TopicList(topics=extracted, umbrella="Transformers"), None)
+        out = node(_transformers_done_state("Transformers에 대해 설명해줘"))
+
+        assert "pending" not in out, extracted                  # 새 주제를 열지 않는다
+        assert "파인튜닝" not in out["messages"][0].content
+        # 조용히 저장하지도 않고, 이미 했다고 알려준다
+        assert out["messages"][0].content == "Transformers는 방금 했어. 저장할까?"
+        assert "saved_documents" not in out and "awaiting_finalize" not in out
+    assert saved == []
+
+
+def test_a_real_new_topic_is_still_taken_even_with_a_different_spelling(tmp_path):
+    node = _confirm_finalize_node_with(
+        TopicList(topics=["Residual Connection"], umbrella="Transformer"), None)
+    out = node(_finished_session_state("아 맞다 residual-connection도 배웠어"))
+    assert out["pending"] == ["Residual Connection"]
+
+
+def test_saying_yes_after_the_notice_still_saves(tmp_path, monkeypatch):
+    monkeypatch.setattr("app.rag.nodes.save_raw_session", lambda **kw: tmp_path / "raw.md")
+    monkeypatch.setattr("app.rag.nodes.write_daily_note", lambda **kw: tmp_path / "t.md")
+    node = _confirm_finalize_node_with(TopicList(topics=[], umbrella=""), None)
+    out = node(_transformers_done_state("응 저장해줘"))
+    assert out["saved_documents"] == [{"type": "dailynote", "file_name": "t.md"}]

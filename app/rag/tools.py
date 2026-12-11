@@ -92,7 +92,9 @@ def make_tools(llm=None, qa_graph=None):
         topics = topic_extractor.invoke(messages)
         # 추출 결과를 그대로 믿지 않는다 — 문장·설명 조각은 주제가 아니다. 전부 걸러지면
         # 가짜 주제로 세션을 여는 대신 다시 물어본다(아래 pending 비었을 때의 길).
-        session = new_session(topic_rules.clean_topics(topics.topics, said), topics.umbrella)
+        # 학습자가 쓴 말에 없는 주제는 추출기가 지어낸 것이다 — 받지 않는다.
+        named = topic_rules.grounded(topic_rules.clean_topics(topics.topics, said), conversation)
+        session = new_session(named, topics.umbrella)
 
         if not session["pending"]:
             return Command(update={"messages": [

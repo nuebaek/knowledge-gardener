@@ -207,7 +207,7 @@ def test_그래프를_타면_실제_thread_id와_turn_id가_기록된다(ledger,
     graph = build_agent_graph(llm=fake, tools=make_tools(llm=fake, qa_graph=_FakeQAGraph()),
                              judge_llm=fake, search_sources=lambda topic: [])
 
-    converse(graph, "오늘 도커 공부했어", "thread-abc")
+    converse(graph, "오늘 도커 공부했어. 레이어 캐시, bind-mount, 네트워크", "thread-abc")
     converse(graph, "이 주제로 시작", "thread-abc")
     converse(graph, "변경 없는 층을 재사용해서 빌드가 빨라져", "thread-abc")
 

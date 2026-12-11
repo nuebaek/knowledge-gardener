@@ -133,7 +133,7 @@ def test_session_start_asks_for_topic_confirmation_first(graph_env):
     fake, graph = graph_env(topics=["레이어 캐시", "bind-mount"],
                             tool_plan={"오늘": ("write_daily", {})})
 
-    res = converse(graph, "오늘 도커 공부했어", "t1")
+    res = converse(graph, "오늘 도커 공부했어. 레이어 캐시, bind-mount, 네트워크", "t1")
 
     assert res.awaiting_topic_confirm is True
     assert res.topics == ["레이어 캐시", "bind-mount"]
@@ -147,7 +147,7 @@ def test_session_start_delivers_recall_question_verbatim(graph_env):
     fake, graph = graph_env(topics=["레이어 캐시", "bind-mount"],
                             tool_plan={"오늘": ("write_daily", {})})
 
-    converse(graph, "오늘 도커 공부했어", "t1")
+    converse(graph, "오늘 도커 공부했어. 레이어 캐시, bind-mount, 네트워크", "t1")
     res = converse(graph, "이 주제로 시작", "t1")
 
     question, dims = recall_question("레이어 캐시")
@@ -165,7 +165,7 @@ def test_session_start_respects_deselected_topics(graph_env):
     fake, graph = graph_env(topics=["레이어 캐시", "bind-mount", "네트워크"],
                             tool_plan={"오늘": ("write_daily", {})})
 
-    converse(graph, "오늘 도커 공부했어", "t1b")
+    converse(graph, "오늘 도커 공부했어. 레이어 캐시, bind-mount, 네트워크", "t1b")
     res = converse(graph, "이 주제로 시작", "t1b", selected_topics=["bind-mount", "네트워크"])
 
     assert res.answer == recall_question("bind-mount")[0]  # 제외된 "레이어 캐시"는 묻지 않는다
@@ -183,7 +183,7 @@ def test_session_completes_and_reports_exactly_one_saved_document(graph_env):
                             tool_plan={"오늘": ("write_daily", {})},
                             confirm_topics=[])
 
-    converse(graph, "오늘 도커 공부했어", "t2")
+    converse(graph, "오늘 도커 공부했어. 레이어 캐시, bind-mount, 네트워크", "t2")
     converse(graph, "이 주제로 시작", "t2")
     mid = converse(graph, "변경 없는 층을 재사용해서 빌드가 빨라져", "t2")
     assert "bind-mount" in mid.answer              # 두 번째 토픽으로 넘어간다
@@ -215,7 +215,7 @@ def test_finalize_confirmation_with_more_topics_resumes_session(graph_env):
                             tool_plan={"오늘": ("write_daily", {})},
                             confirm_topics=["쿠버네티스"])
 
-    converse(graph, "오늘 도커 공부했어", "t5")
+    converse(graph, "오늘 도커 공부했어. 레이어 캐시, bind-mount, 네트워크", "t5")
     converse(graph, "이 주제로 시작", "t5")
     confirm = converse(graph, "변경 없는 층 재사용", "t5")
     assert confirm.answer.endswith(FINALIZE_CONFIRM_MESSAGE)  # 앞에 한 줄 피드백이 붙는다
@@ -238,7 +238,7 @@ def test_all_skip_session_keeps_every_topic_as_seedling(graph_env, isolated_writ
                             tool_plan={"오늘": ("write_daily", {})},
                             confirm_topics=[])
 
-    converse(graph, "오늘 도커 공부했어", "t3")
+    converse(graph, "오늘 도커 공부했어. 레이어 캐시, bind-mount, 네트워크", "t3")
     converse(graph, "이 주제로 시작", "t3")
     # "모르겠어"는 바로 넘기지 않고 힌트 칸으로 간다. 자료에 해당 대목이 없으니 그 다음
     # 칸에서 없다고 말하고 🌱로 넘긴다 — 토픽마다 두 번 묻고 끝난다.
@@ -272,7 +272,7 @@ def test_answered_topic_is_not_asked_again(graph_env):
                             verdicts=["explained", "explained"],
                             tool_plan={"오늘": ("write_daily", {})})
 
-    converse(graph, "오늘 도커 공부했어", "t4")
+    converse(graph, "오늘 도커 공부했어. 레이어 캐시, bind-mount, 네트워크", "t4")
     first = converse(graph, "이 주제로 시작", "t4")
     second = converse(graph, "변경 없는 층 재사용", "t4")
     last = converse(graph, "호스트 디렉터리 연결", "t4")
@@ -320,3 +320,13 @@ def test_topicless_start_falls_back_to_agent_without_opening_a_session(graph_env
     assert graph.get_state({"configurable": {"thread_id": "t7"}}).values.get("pending") in (None, [])
     assert res.saved_documents == []
     assert res.answer == "정리해서 알려줄게요"  # ToolMessage가 아니라 agent 발화로 마무리
+
+
+def test_a_topic_the_learner_never_wrote_does_not_start_a_session(graph_env):
+    """추출기가 지어낸 주제("파인튜닝")로 세션을 열지 않는다 — 학습자 말에 있는 것만 주제가 된다."""
+    _, graph = graph_env(topics=["파인튜닝"], tool_plan={"오늘": ("write_daily", {})})
+
+    res = converse(graph, "오늘 Transformers 공부했어", "t8")
+
+    assert graph.get_state({"configurable": {"thread_id": "t8"}}).values.get("pending") in (None, [])
+    assert "파인튜닝" not in res.answer

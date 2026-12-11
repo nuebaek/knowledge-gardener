@@ -409,9 +409,19 @@ def make_study_node(judge_llm, gen_llm, search_sources, search_excerpt=None):
         # 학습자가 이번 세션에서 한 설명. 거기서 떠온 구절은 주제가 아니다.
         said = " ".join([a["explanation"] for a in state["answered"]]
                         + [s["user_wording"] for s in state["seedlings"]])
-        fresh = [t for t in topic_rules.clean_topics(topics.topics, said) if t not in done]
+        # 추출기가 지어낸 주제는 받지 않는다 — 학습자가 이 답에서 실제로 쓴 이름만 새 주제가 된다.
+        named = topic_rules.grounded(topic_rules.clean_topics(topics.topics, said), last_user_msg)
+        # "Transformer"와 "Transformers"는 같은 주제다 — 철자만 달라 다시 묻지 않는다.
+        fresh = [t for t in named if not any(topic_rules.same_topic(t, d) for d in done)]
 
         if not fresh:
+            # 이미 끝낸 주제를 다시 말했다면("Transformers에 대해 설명해줘") 저장 확인으로 넘기지도,
+            # 조용히 저장하지도 않고 알려준다. 추출기가 아무것도 못 찾은 경우에도 말에서 직접 본다.
+            again = topic_rules.mentioned(sorted(done), last_user_msg)
+            if again:
+                names = ", ".join(again)
+                return {"messages": [AIMessage(
+                    f"{names}{followup.particle(again[-1], '은', '는')} 방금 했어. 저장할까?")]}
             return finalize_node(state)
 
         question, dims = recall_question(fresh[0])
