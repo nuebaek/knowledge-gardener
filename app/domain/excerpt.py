@@ -193,10 +193,30 @@ def cue_score(sentence: str, dim: str | None, terms: list[str]) -> int:
     if dim == "definition":
         if _DEF_STRONG.search(sentence):
             score += 1
-        words = [_norm(w) for w in _TOKEN.findall(sentence)][:4]
-        if any(t in w or w in t for t in terms for w in words if len(w) >= 2):
+        if _topic_is_subject(sentence, terms):
             score += 1   # 주제가 문장의 주어 자리에 있다 — "Transformers are …"
     return score
+
+
+def _topic_is_subject(sentence: str, terms: list[str]) -> bool:
+    """문장 앞머리에 주제어가 낱말 그대로 있나. "StyleGAN is …"의 GAN은 주제가 아니다."""
+    words = [_norm(w) for w in _TOKEN.findall(sentence)][:4]
+    return any(w == t if t.isascii() else (w[:2] == t[:2] and not w.isascii())
+               for t in terms for w in words if len(w) >= 2)
+
+
+def fits_dim(sentence: str, dim: str | None, terms: list[str]) -> bool:
+    """물어본 차원의 근거로 보여줄 만한 문장인가. 차원을 안 정했으면 늘 참.
+
+    주제어가 들어 있다는 것만으로는 부족하다 — 정의를 물었는데 "X는 Y의 확장이다" 같은
+    관계 문장을 보여주면 학습자는 엉뚱한 자료를 본다(2026-12-15 오너 GAN 테스트).
+    정의는 주제가 주어이고 정의형이어야 하고, 나머지는 그 차원의 단서가 있어야 한다.
+    """
+    if not dim:
+        return True
+    if dim == "definition":
+        return _topic_is_subject(sentence, terms) and cue_score(sentence, dim, terms) >= 2
+    return cue_score(sentence, dim, terms) >= 1
 
 
 def pick_excerpt(chunks: list[tuple[str, str]], topic: str, dim: str | None = None) -> tuple[str, int]:
@@ -212,6 +232,8 @@ def pick_excerpt(chunks: list[tuple[str, str]], topic: str, dim: str | None = No
         for sentence in sentences(text, prefix):
             hits = overlap(sentence, terms)
             if terms and hits == 0:
+                continue
+            if not fits_dim(sentence, dim, terms):
                 continue
             cue = cue_score(sentence, dim, terms)
             # 겹침이 먼저, 차원 단서가 그다음, 길이가 알맞은 것, 순위가 앞선 것 순서.

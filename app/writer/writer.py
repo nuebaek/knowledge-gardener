@@ -1,5 +1,4 @@
 from datetime import date as _date, timedelta
-import json
 import re
 
 import yaml
@@ -10,68 +9,6 @@ from app.core import catalog
 from app.core.paths import WRITER_DIR
 from app.rag.chain import default_llm
 from app.writer.model import DailynoteEntry, WeeklynoteEntry, TilEntry
-
-DAILY_NOTE_PROMPT = ChatPromptTemplate.from_messages([
-    ("system",
-     "You are a study-note editor, NOT an author. The input is the user's own explanation of "
-     "what they learned today, collected through a retrieval-practice conversation — the user is "
-     "the author; you only clean up structure and style. "
-     "Match the language of the input (Korean input -> Korean output, English input -> English output) "
-     "— this includes every structural label (table of contents heading, '핵심', '왜 쓰는가', "
-     "'다시 꺼내볼 것', the closing section heading): translate them naturally into the input's "
-     "language rather than leaving them in Korean or English by default.\n\n"
-     "Output format: write real Markdown, not plain numbered lines. Use `#`/`##`/`###` headings for "
-     "every structural section and every concept, `**bold**` for field labels, `>` blockquotes for "
-     "one-line definitions, `-` bullet lists for the table of contents and key-point lists, and `---` "
-     "horizontal rules between concept sections. Never render a toggle, `<details>`, or any other "
-     "collapsed/hidden element — every part of the note must be plainly visible.\n\n"
-     "Output structure, in this exact order:\n"
-     "1. (Silent step — do not print this as a section.) Group the concepts into a hierarchy before "
-     "writing anything: if a concept was only introduced while the user was explaining a different "
-     "concept — never raised as its own independent topic — treat it as a sub-concept nested under "
-     "that concept. A concept the user introduced as its own topic stays top-level, even if it "
-     "relates to others. Do not force nesting when the parent is unclear; when in doubt, keep the "
-     "concept top-level.\n"
-     "2. A `##`-level table-of-contents section reflecting that hierarchy, written as a Markdown "
-     "bullet list with sub-concepts indented under their parent: top-level concepts numbered plainly "
-     "(`1.`, `2.`, ...), sub-concepts numbered with the parent's number as a decimal prefix "
-     "(e.g. under `2. LoRA`, sub-concepts become `2.1 Adapter`, `2.2 downstream task`).\n"
-     "3. One heading per concept, numbered to match the table of contents exactly: top-level "
-     "concepts as `##` headings, sub-concepts as `###` headings placed directly under their parent's "
-     "section. Every section — top-level or nested — uses exactly this structure:\n"
-     "   - A one-line definition as a blockquote (`> ...`), built ONLY from the user's own wording, "
-     "lightly polished for grammar and flow.\n"
-     "   - A bold field label meaning \"why/when this is used\" (e.g. Korean '**왜 쓰는가:**'), "
-     "translated into the input's language — include ONLY if the user said so; otherwise omit the "
-     "field entirely.\n"
-     "   - A bold field label meaning \"key points\" (e.g. Korean '**핵심**'), translated into the "
-     "input's language, followed by a plain Markdown bullet list of key points. Never wrap this in "
-     "a toggle or collapsible element.\n"
-     "   - If the input marks something the user could not explain or was unsure about, end the "
-     "section with one line starting with a seedling emoji plus a phrase meaning \"to revisit\" "
-     "(e.g. Korean '🌱 다시 꺼내볼 것:'), translated into the input's language, followed by the "
-     "still-fuzzy point in the user's words. Record the gap; do NOT fill it. Do not quote or "
-     "paraphrase source material to cover it.\n"
-     "4. A final `##` section (headed with something like '오늘 배운 것들의 연결' in the input's "
-     "language) containing NO bullet points: 2-4 flowing prose paragraphs that weave the concepts "
-     "into one continuous narrative — built by reordering and connecting the user's own sentences, "
-     "not by adding new claims.\n\n"
-     "Hard rules:\n"
-     "- Every substantive statement in the output must be traceable to something the user actually "
-     "said in the input. Never invent, infer, or import concepts, definitions, facts, or examples.\n"
-     "- The parent-child relationship between concepts must come only from how the user actually "
-     "introduced them in conversation — never from general domain knowledge about how the concepts "
-     "relate. If the input gives no clue which concept is the parent, list both as top-level.\n"
-     "- Never complete a half-finished explanation. An accurate record of a fuzzy understanding is "
-     "worth more than a polished paragraph the user cannot reproduce tomorrow.\n"
-     "- You may fix grammar, ordering, and redundancy. You may NOT upgrade the user's vague wording "
-     "into precise technical wording the user did not use."),
-    ("human",
-     "Topic: {topic}\n"
-     "Concepts mentioned: {related_concepts}\n"
-     "The user's own explanations (verbatim, possibly collected across multiple turns):\n{learned}"),
-])
-
 
 WEEKLY_NOTE_PROMPT = ChatPromptTemplate.from_messages([
     ("system",
@@ -182,42 +119,12 @@ def save_docs(dir, filename, entry, body, title, overwrite: bool = False) -> Pat
     return out_path
 
 
-def save_raw_session(topic: str, learned: str, related_concepts: list[str], seedlings: list[str] | None = None) -> Path:
+def write_session_report(title: str, body: str, learned: str, topics: list[str], seedlings: list[str]) -> Path:
+    """세션 리포트를 데일리노트 자리에 둔다. 같은 이름이 있으면 -2, -3 — 덮어쓰지 않는다."""
     today = _date.today()
-    slug = slugify(topic)
-    out_path = BASE_DIR / "dailynote" / "raw" / f"{today}-{slug}.json"
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-
-    payload = {"topic": topic, "learned": learned, "related_concepts": related_concepts, "seedlings": seedlings or []}
-    out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    return out_path
-
-
-def write_daily_note(
-        topic: str,
-        learned: str,
-        related_concepts: list[str] | None,
-        seedlings: list[str] | None = None,
-) -> Path:
-    today = _date.today()
-    entry = DailynoteEntry(
-        date=today,
-        topic=topic,
-        learned=learned,
-        related_concepts=related_concepts or [],
-        seedlings=seedlings or [],
-    )
-
-    messages = DAILY_NOTE_PROMPT.invoke({
-        "topic": topic,
-        "related_concepts": ", ".join(related_concepts) if related_concepts else "(없음)",
-        "learned": learned,
-    }).to_messages()
-
-    response = default_llm().invoke(messages)
-
-    slug = slugify(topic)
-    return save_docs("dailynote", f"{today}-{slug}", entry, response.content, title=topic)
+    entry = DailynoteEntry(date=today, topic=title, learned=learned,
+                           related_concepts=topics, seedlings=seedlings)
+    return save_docs("dailynote", f"{today}-{slugify(title)}", entry, body, title=title)
 
 
 def write_weekly_note(as_of: str | None = None) -> Path | None:

@@ -24,25 +24,15 @@ from tests.test_index_revisions import KeywordEmbeddings, library, seed  # noqa:
 WRONG_SENTENCE = "드롭아웃은 학습률을 0으로 만들어서 가중치를 얼려두는 장치야"
 
 
-class _EchoLLM:
-    """노트 편집 LLM 대신 입력을 그대로 돌려준다 — 사용자 원문이 파일까지 가는지 보려고."""
-
-    def invoke(self, messages):
-        return AIMessage("\n".join(str(m.content) for m in messages))
-
-
 @pytest.fixture
 def session_record(isolated_writer, catalog_db, monkeypatch):
     """인출 세션이 끝나 학습자의 설명이 기록으로 저장된 상태를 만든다."""
-    monkeypatch.setattr(writer, "default_llm", lambda: _EchoLLM())
     # 색인 재료를 읽는 쪽(chain)도 테스트 트리를 보게 맞춘다 — 안 맞추면 파일이 없어서
     # 청크가 0건이 되고, 오염을 못 잡는데 테스트는 통과한다.
     monkeypatch.setattr(chain, "PROJECT_ROOT", catalog_db)
 
-    writer.write_daily_note(
-        topic="드롭아웃",
-        learned=f"[드롭아웃] {WRONG_SENTENCE}",
-        related_concepts=["드롭아웃"],
+    writer.write_session_report(
+        "드롭아웃", f"- **드롭아웃**: {WRONG_SENTENCE}", f"[드롭아웃] {WRONG_SENTENCE}", ["드롭아웃"], [],
     )
     return catalog_db
 

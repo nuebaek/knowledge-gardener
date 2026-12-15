@@ -74,11 +74,12 @@ Knowledge Gardener는 사용자의 빈칸을 대신 채우지 않습니다.
 
 | 원칙 | 시스템에서 어떻게 구현했는가 |
 |------|---------------------------|
-| 설명은 사용자가 한다 | `write_daily`는 질문만 생성하며, 답을 대신 작성하지 않는다. |
-| 시작할 주제도 사용자가 정한다 | `write_daily`가 뽑은 주제를 그대로 쓰지 않고, `confirm_topics` 단계에서 사용자가 확인·선택한 것만 세션에 남긴다. |
+| 설명은 사용자가 한다 | 인출 세션은 질문만 하며, 답을 대신 작성하지 않는다. |
+| 모드도 사용자가 정한다 | 첫 화면의 입구 버튼(설명하기 / 물어보기)이 모드를 정하고, 세션 중 입력창의 말은 늘 답이다. 힌트·모르겠어·다음 주제·끝내기는 버튼이다. |
+| 시작할 주제도 사용자가 정한다 | 추출한 주제를 그대로 쓰지 않고, `confirm_topics` 단계에서 사용자가 확인·선택한 것만 세션에 남긴다. |
 | 모르면 채우지 않는다 | 설명하지 못한 개념은 보완하지 않고 **🌱 Seedling**으로만 기록한다. |
 | 얕은 이해는 더 묻는다 | 설명이 피상적이면 반드시 후속 질문을 생성한다. |
-| 사용자 확인 후 저장한다 | 마지막 토픽에서도 바로 저장하지 않고 반드시 저장 여부를 확인한다. |
+| 끝나면 리포트가 남는다 | 세션이 끝나면 코드가 🌱 리포트(설명한 것·빠진 차원·자료 발췌·메모한 개념)를 만들어 저장한다. |
 
 ---
 
@@ -101,27 +102,21 @@ Knowledge Gardener는 이 흐름을 **LangGraph 기반의 상태 머신(State Ma
 - **pending** : 아직 설명하지 않은 토픽
 - **answered** : 충분히 설명한 토픽
 - **seedlings** : 다시 복습할 토픽
-- **awaiting_finalize** : 저장 여부를 확인하는 단계
+- **noted** : 세션 중 물어본 다른 개념(리포트에 남고, 끝난 뒤 질의응답으로 잇는다)
 
 ```mermaid
 flowchart TD
-    U(["사용자 발화"]) --> A{"agent"}
+    U(["요청: mode · action"]) --> R{"route_start<br/>(코드)"}
 
-    A -->|질문| AQ["answer_question"]
-
-    A -->|"오늘 공부했어"| WD["write_daily"]
-
-    A -->|기타| R["응답"]
-
-    WD --> TC["confirm_topics<br/>(주제 확인)"]
+    R -->|"qa"| Q["qa<br/>자료 검색 답변"]
+    R -->|"recall, 회고 입력"| B["begin<br/>(주제 추출)"]
+    B --> TC["confirm_topics<br/>(주제 확인)"]
     TC --> S["study"]
+    R -->|"세션 중"| S
 
     S -->|"더 파고들기"| S
     S -->|"다음 토픽"| S
-    S -->|"토픽 종료"| C["confirm_finalize"]
-
-    C -->|"새 토픽 발견"| S
-    C -->|"없음"| F["finalize"]
+    S -->|"토픽 소진 · 끝내기"| RP["🌱 리포트 저장"]
 ```
 
 학습 세션이 끝나면 결과는 Daily Note, Weekly Note, TIL로 저장되며,
@@ -163,7 +158,7 @@ flowchart TB
 
     subgraph app["FastAPI"]
         LIFE["lifespan<br/>sync_from_disk +<br/>그래프 1회 구성"]
-        AGENT["LangGraph 에이전트<br/>tool-calling + 체크포인터"]
+        AGENT["LangGraph 그래프<br/>mode·action 라우팅 + 체크포인터"]
     end
 
     NOTES["data/writer/*.md<br/>데일리, 주간, TIL"]
@@ -171,8 +166,8 @@ flowchart TB
     MD -->|"해시 바뀐 것만"| CAT
     CAT --> VEC
     LIFE --> AGENT
-    AGENT -->|"answer_question<br/>검색"| VEC
-    AGENT -->|write_daily| NOTES
+    AGENT -->|"질의응답<br/>검색"| VEC
+    AGENT -->|세션 리포트| NOTES
     NOTES -->|다시 인덱싱| CAT
 
     UI["웹 UI<br/>대화 + 문서함"] <--> AGENT

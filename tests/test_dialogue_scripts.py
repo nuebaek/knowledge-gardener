@@ -55,7 +55,7 @@ class Dialogue:
     def __init__(self, topics, observations, *, excerpt=("", ""), writer=None):
         llm = _LLM(observations, writer)
         find = excerpt if callable(excerpt) else (lambda t, dim=None: excerpt)   # 주제별로 다를 수 있다
-        node, *_ = make_study_node(llm, llm, search_sources=lambda t: [], search_excerpt=find)
+        node, *_ = make_study_node(llm, llm, search_excerpt=find)
         self.node = node
         self.judged = llm._judge.seen
         first, dims = followup.FRAMES, None
@@ -68,9 +68,9 @@ class Dialogue:
         }
         self.said = [question]
 
-    def say(self, text: str) -> str:
+    def say(self, text: str, action: str | None = None) -> str:
         self.state["messages"] = self.state["messages"] + [HumanMessage(text)]
-        out = self.node(self.state)
+        out = self.node(self.state, {"configurable": {"action": action}} if action else None)
         self.state = {**self.state, **out,
                       "messages": self.state["messages"] + list(out.get("messages") or [])}
         answer = out["messages"][0].content if out.get("messages") else ""
@@ -122,7 +122,7 @@ def test_content_free_reply_is_not_graded_as_an_explanation():
     judge = _Judge([_obs(depth=(2, 1, 0, 0), evidence=("회전 방식", "", "", ""))])
     llm = _LLM([_obs(depth=(2, 1, 0, 0), evidence=("회전 방식", "", "", ""))])
     llm._judge = judge
-    node, *_ = make_study_node(llm, llm, search_sources=lambda t: [],
+    node, *_ = make_study_node(llm, llm,
                                search_excerpt=lambda t, dim=None: ("", ""))
     state = {"messages": [HumanMessage("RoPE는 위치인코딩의 종류로, 회전 방식이야")],
              "pending": ["RoPE"], "answered": [], "seedlings": [],
@@ -178,7 +178,7 @@ def test_without_a_matching_excerpt_it_says_so_instead_of_making_one_up():
     a3 = d.say("그래도 모르겠어")
 
     assert not d.repeated
-    assert followup.NO_MATERIAL_MESSAGE in a3     # 지어낸 발췌 대신 없다고 말한다
+    assert "문장은 없어" in a3 and "지어내서 알려주진 않을게" in a3    # 지어낸 발췌 대신 없다고 말한다
     assert "ALiBi" in a3                          # 그리고 다음 주제로
     assert [s["topic"] for s in d.state["seedlings"]] == ["RoPE"]
     assert d.state["answered"] == []              # 도움 받아 통과도 아니다
@@ -247,7 +247,7 @@ def test_the_rope_dialogue_the_owner_had_without_any_material():
     assert "queen" not in said[1] and "…" not in said[1]
     # 포기에 "딴 얘기 같아"로 되묻지 않는다. 자료에 없으니 없다고 말하고 넘어간다
     assert "다른 얘기 같아" not in said[2]
-    assert followup.NO_MATERIAL_MESSAGE in said[2]
+    assert "문장은 없어" in said[2] and "지어내서 알려주진 않을게" in said[2]
     assert [s["topic"] for s in d.state["seedlings"]] == ["RoPE"]
     # 자료를 보여준 적이 없으니 다음 주제의 통과는 "도움 받아 통과"가 아니다
     assert "자료를 보고 정리했네" not in said[3]
@@ -325,7 +325,7 @@ def _transformers_dialogue():
         return (TRANSFORMER_CHUNK, TRANSFORMER_SOURCE) if topic == "Transformers" else ("", "")
 
     turns = ROPE_TURNS[:3] + [
-        ("Transformers에 대해 설명해줘", _obs()),
+        ("Transformers는 어텐션으로 만든 모델이야", _obs()),
         (TRANSFORMER_LINE, _obs()),
         ("트랜스포머?", _obs(depth=(1, 0, 0, 0), evidence=(TRANSFORMER_LINE, "", "", ""))),
         ("그건 논문 제목이ㅑㅇ", _obs(depth=(0, 1, 0, 0), evidence=("", TRANSFORMER_LINE, "", ""))),
