@@ -41,6 +41,7 @@ DEFAULT_PACE_S = 4.0
 class Turn:
     message: str
     selected_topics: tuple[str, ...] | None = None
+    mode: str = "recall"   # 이 시나리오들은 모두 인출 세션이다
 
 
 @dataclass(frozen=True)
@@ -175,7 +176,7 @@ def prompt_fingerprint() -> str:
     parts = []
     # 인출 질문은 코드 템플릿이라 프롬프트가 없다 — 질문 문장이 바뀌면 rubric.py가 바뀌고,
     # 그건 git sha로 잡힌다(프롬프트 해시의 일이 아니다).
-    for name in ("AGENT_SYSTEM_PROMPT", "TURN_PROMPT", "TOPIC_EXTRACT_PROMPT"):
+    for name in ("TURN_PROMPT", "TOPIC_EXTRACT_PROMPT"):
         parts.append(f"{name}={getattr(prompts, name, '')!r}")
     return telemetry.prompt_hash("\n".join(parts))
 
@@ -205,7 +206,7 @@ def run_scenarios(graph, scenarios, repeats: int, *, pace_s: float = 0.0,
                 selected = list(turn.selected_topics) if turn.selected_topics else None
                 start = time.perf_counter()
                 try:
-                    converse(graph, turn.message, thread_id, selected, turn_id=turn_id)
+                    converse(graph, turn.message, thread_id, selected, turn_id=turn_id, mode=turn.mode)
                 except Exception as exc:  # 한 턴이 죽어도 남은 시나리오는 계속 재야 한다
                     failed_turns += 1
                     print(f"  ! {scenario.name} r{rep} 턴{index + 1} 실패 "

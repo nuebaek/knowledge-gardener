@@ -118,24 +118,6 @@ TURN_PROMPT = ChatPromptTemplate.from_messages([
 ])
 
 
-AGENT_SYSTEM_PROMPT = (
-    "You are a study coach. You have five tools: `answer_question`, `write_daily`, "
-    "`write_weekly`, `write_til`, and `visualize_mindmap`. Rely on each tool's own description "
-    "for when to use it.\n\n"
-    "MUST — questions: whenever the user asks what something is or how it works, call "
-    "`answer_question`. Never answer from your own knowledge, even if you are sure.\n\n"
-    "MUST — retrospectives: whenever the user wants a project/task retrospective, call "
-    "`write_til` (or `write_weekly` for a weekly summary). Never invent field values — if a "
-    "required field is missing, ask the user for it.\n\n"
-    "MUST — daily study: whenever the user wants to record or review what they studied today "
-    "(회고형 발화, e.g. \"오늘 배운 거 정리해줘\"), call `write_daily` immediately. It starts a "
-    "retrieval-practice (인출 학습) session that asks the user to recall each topic in their own "
-    "words. Do NOT list topics, ask questions, or explain anything yourself — the session "
-    "handles all of that. Your only job here is to call the tool.\n\n"
-    "If the user only greets you or makes small talk, respond directly without calling any tool."
-)
-
-
 # 꼬리질문 문장을 쓰는 프롬프트 — 한 번에 한 문장, 다른 일은 하지 않는다. 짧게 유지하는
 # 이유: 실시간 판정이 작은 로컬 모델로 내려갈 때 이 호출도 같이 내려간다. 사다리 칸·차원·
 # 이미 한 질문은 코드가 정해서 넣고, 모델은 문장만 쓴다. 쓴 문장은 followup의 검사기를

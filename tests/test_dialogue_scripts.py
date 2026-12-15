@@ -55,7 +55,7 @@ class Dialogue:
     def __init__(self, topics, observations, *, excerpt=("", ""), writer=None):
         llm = _LLM(observations, writer)
         find = excerpt if callable(excerpt) else (lambda t, dim=None: excerpt)   # 주제별로 다를 수 있다
-        node, *_ = make_study_node(llm, llm, search_sources=lambda t: [], search_excerpt=find)
+        node, *_ = make_study_node(llm, llm, search_excerpt=find)
         self.node = node
         self.judged = llm._judge.seen
         first, dims = followup.FRAMES, None
@@ -122,7 +122,7 @@ def test_content_free_reply_is_not_graded_as_an_explanation():
     judge = _Judge([_obs(depth=(2, 1, 0, 0), evidence=("회전 방식", "", "", ""))])
     llm = _LLM([_obs(depth=(2, 1, 0, 0), evidence=("회전 방식", "", "", ""))])
     llm._judge = judge
-    node, *_ = make_study_node(llm, llm, search_sources=lambda t: [],
+    node, *_ = make_study_node(llm, llm,
                                search_excerpt=lambda t, dim=None: ("", ""))
     state = {"messages": [HumanMessage("RoPE는 위치인코딩의 종류로, 회전 방식이야")],
              "pending": ["RoPE"], "answered": [], "seedlings": [],
@@ -325,7 +325,7 @@ def _transformers_dialogue():
         return (TRANSFORMER_CHUNK, TRANSFORMER_SOURCE) if topic == "Transformers" else ("", "")
 
     turns = ROPE_TURNS[:3] + [
-        ("Transformers에 대해 설명해줘", _obs()),
+        ("Transformers는 어텐션으로 만든 모델이야", _obs()),
         (TRANSFORMER_LINE, _obs()),
         ("트랜스포머?", _obs(depth=(1, 0, 0, 0), evidence=(TRANSFORMER_LINE, "", "", ""))),
         ("그건 논문 제목이ㅑㅇ", _obs(depth=(0, 1, 0, 0), evidence=("", TRANSFORMER_LINE, "", ""))),

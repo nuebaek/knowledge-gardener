@@ -1,7 +1,6 @@
 import logging
 
-from langgraph.graph import MessagesState
-from langchain_core.messages import AIMessage, SystemMessage
+from langchain_core.messages import AIMessage
 from app.core import attempts, catalog, jobs, telemetry
 from app.domain import excerpt as excerpt_text
 from app.domain import followup, rubric, topics as topic_rules
@@ -13,15 +12,15 @@ from app.rag.chain import (
 from app.rag.prompts import TOPIC_EXTRACT_PROMPT
 from app.rag.state import GraphState, StudySessionState
 from app.rag.study_session import (
-    MAX_CONTEXT_MESSAGES, apply_verdict, flatten_conversation, is_complete, serialize_for_daily_note,
+    apply_verdict, build_report, flatten_conversation, is_complete, new_session,
 )
-from app.schemas.rag import TopicList
-from app.writer.writer import save_raw_session, write_daily_note
+from app.schemas.rag import RubricObservation, RubricResult, DimScore, TurnResult, TopicList
+from app.writer.writer import write_session_report
 
 logger = logging.getLogger(__name__)
 
 NO_CONTEXT_ANSWER = "제공된 자료에 이 내용이 없습니다."  # PROMPT가 근거 없을 때 쓰라고 지시하는 문구와 동일
-FINALIZE_CONFIRM_MESSAGE = "수고했어요! 오늘 배운 내용 정리해서 저장할까요? 더 이야기하고 싶은 게 있으면 말해주세요."
+NO_TOPIC_MESSAGE = "정리할 학습 주제를 찾지 못했어요. 뭘 공부했는지 조금 더 말해줄래요?"
 # judge가 전부 실패한 턴 — 답은 저장됐고 판정만 뒤로 밀렸다는 걸 사용자에게 그대로 말한다.
 JUDGE_UNAVAILABLE_MESSAGE = "답은 저장했어요. 판정이 지금 안 돼서 나중에 다시 할게요."
 
@@ -34,15 +33,16 @@ def _last_question(messages) -> str:
     return ""
 
 
-def make_agent_node(llm, tools, system_prompt):
-    llm_with_tools = apply_fallback(llm, lambda m: m.bind_tools(tools))
+def make_qa_node(qa_graph):
+    """질의응답 입구 — 도구를 고르는 LLM 없이 질문을 곧장 자료 검색 그래프로 보낸다."""
+    def qa_node(state: StudySessionState):
+        result = qa_graph.invoke({"question": state["messages"][-1].content})
+        sources = result.get("sources", [])
+        cited = ", ".join(sources) or "없음"
+        return {"sources": [sources], "messages": [AIMessage(
+            f"{result['answer']}\n\n(출처: {cited})", additional_kwargs={"kind": "answer"})]}
 
-    def agent_node(state: MessagesState):
-        messages = [SystemMessage(content=system_prompt)] + state["messages"][-MAX_CONTEXT_MESSAGES:]
-        response = llm_with_tools.invoke(messages)
-        return {"messages": [response]}
-
-    return agent_node
+    return qa_node
 
 
 def make_nodes(vectorstore, prompt, rewrite_prompt, llm, bm25=None, bm25_docs=None, reranker=None):
@@ -114,27 +114,7 @@ def make_nodes(vectorstore, prompt, rewrite_prompt, llm, bm25=None, bm25_docs=No
     return retrieve_node, generate_node, grade_docs_node, rewrite_query_node
 
 
-def _unjudged_turn(state: StudySessionState, topic: str, next_topic: str | None) -> dict:
-    """judge가 실패한 턴. 답은 `attempts`에 있으니 세션은 멈추지 않고 다음 주제로 넘어간다.
-
-    answered · seedlings에는 넣지 않는다 — 통과도 🌱도 아직 모르기 때문이다. 그 주제의
-    판정은 `rejudge` 작업이 `attempts`에 채운다(복습 일정도 거기서 읽는다).
-    """
-    pending = [t for t in state["pending"] if t != topic]
-    out = {"pending": pending, "current_explanation": "", "ladder_step": 0,
-           "asked_dim": None, "asked_questions": [], "empty_nudges": 0,
-           "shown_excerpt": False, "topic_start": len(state["messages"])}
-    if pending:
-        question, dims = rubric.next_topic_question(next_topic)
-        out["required_dims"] = list(dims)
-        out["messages"] = [AIMessage(f"{JUDGE_UNAVAILABLE_MESSAGE} {question}")]
-        return out
-    out["awaiting_finalize"] = True
-    out["messages"] = [AIMessage(f"{JUDGE_UNAVAILABLE_MESSAGE} {FINALIZE_CONFIRM_MESSAGE}")]
-    return out
-
-
-def make_study_node(judge_llm, gen_llm, search_sources, search_excerpt=None):
+def make_study_node(judge_llm, gen_llm, search_excerpt=None):
     topic_extractor = apply_fallback(gen_llm, lambda m: m.with_structured_output(TopicList))
     write_followup = make_followup_writer(gen_llm)
     find_excerpt = search_excerpt if search_excerpt is not None else (lambda topic, dim=None: ("", ""))
@@ -176,15 +156,141 @@ def make_study_node(judge_llm, gen_llm, search_sources, search_excerpt=None):
         if not is_complete(new_state):
             out["messages"] = [AIMessage(" ".join(filter(None, (lead, next_q))))]
             return out
-        out["awaiting_finalize"] = True
-        out["messages"] = [AIMessage(" ".join(filter(None, (lead, FINALIZE_CONFIRM_MESSAGE))))]
+        return _finish(state, out, lead)
+
+    def _finish(state, out, lead=""):
+        """세션이 끝났다 — 확인을 묻지 않고 🌱 리포트를 바로 만들어 저장한다."""
+        merged = {**state, **out}
+        excerpts = {}
+        for item in merged["seedlings"]:
+            try:
+                excerpts[item["topic"]] = find_excerpt(item["topic"])
+            except Exception:
+                logger.exception("리포트 자료 발췌 실패: %s", item["topic"])
+        title, body, learned = build_report(merged, excerpts)
+        out.update({"pending": [], "current_explanation": "", "required_dims": [], "ladder_step": 0,
+                    "asked_dim": None, "asked_questions": [], "empty_nudges": 0, "shown_excerpt": False})
+        out["messages"] = [AIMessage("\n\n".join(filter(None, (lead, body))),
+                                     additional_kwargs={"kind": "report"})]
+        if not (merged["answered"] or merged["seedlings"]):
+            return out   # 기록할 설명이 없으면 파일을 만들지 않는다
+        topics = list(dict.fromkeys([a["topic"] for a in merged["answered"]]
+                                    + [i["topic"] for i in merged["seedlings"]]))
+        try:
+            path = write_session_report(title, body, learned, topics,
+                                        [i["topic"] for i in merged["seedlings"]])
+            out["saved_documents"] = [{"type": "dailynote", "file_name": path.name}]
+        except Exception:
+            logger.exception("리포트 저장 실패 — 화면에는 그대로 보여준다")
+            out["messages"][0].content += "\n\n(저장에는 실패했어요. 위 내용을 복사해 두세요.)"
         return out
 
-    def study_node(state: StudySessionState):
+    def _descend(state, topic, next_topic, rung, *, learner_words, lead_msg=""):
+        """사다리를 rung 칸으로 내려 그 칸의 질문을 한다. 자료가 없으면 🌱로 넘긴다."""
+        asked_dims = state.get("required_dims") or []
+        dim = followup.pick_dim(asked_dims, state.get("asked_dim"))
+        asked = list(state.get("asked_questions") or [])
+        text, _, _, shown = _ask(topic, rung, dim, quote="", learner_words=learner_words, asked=asked)
+        if text is None:
+            return _move_on(state, topic, next_topic, learner_words, outcome="partial", weak=asked_dims,
+                            lead=f"{followup.feedback_line('', asked_dims)} {followup.NO_MATERIAL_MESSAGE}")
+        return {"ladder_step": rung, "asked_dim": dim, "empty_nudges": 0, "asked_questions": asked + [text],
+                "messages": [AIMessage(text)],
+                "shown_excerpt": bool(state.get("shown_excerpt")) or shown}
+
+    def _hint(state, topic, next_topic):
+        """힌트 보기 — 사다리 한 칸 아래(자료를 보여준다). 채점도 기록도 없다."""
+        step = state.get("ladder_step", 0)
+        rung = followup.next_step(step, skipped=True)
+        if rung is None:
+            return {"messages": [AIMessage("보여줄 힌트는 다 보여줬어. 내 말로 해보거나 '모르겠어'를 눌러줘.")]}
+        return _descend(state, topic, next_topic, rung, learner_words=state.get("current_explanation", ""))
+
+    def _give_up(state, topic, next_topic, message):
+        """모르겠어 — 이 주제를 지금 포기. 자료가 있으면 보여주고, skip으로 기록해 🌱로 남긴다."""
+        asked_dims = state.get("required_dims") or []
+        wording = state.get("current_explanation") or message
+        ids = telemetry.current()
+        attempt_id = attempts.start(
+            catalog.DEFAULT_USER_ID, thread_id=ids.get("thread_id") or "unthreaded",
+            turn_id=ids.get("turn_id") or telemetry.new_turn_id(), topic=topic,
+            question_text=_last_question(state["messages"]), required_dims=asked_dims,
+            rule_version=rubric.DEFAULT_RULE_VERSION, wording=wording,
+            hinted=state.get("ladder_step", 0) >= followup.HINT_STEP,
+            ladder_step=state.get("ladder_step", 0), meta_reply="give_up")
+        blank = DimScore(evidence="", score=0)
+        observation = RubricObservation.of(RubricResult(
+            skipped=True, hedged=False, definition=blank, mechanism=blank, application=blank,
+            connection=blank), asked_dims)
+        attempts.finish(attempt_id, observation=observation, result=TurnResult(
+            verdict="skip", passed=False, weak=list(asked_dims), rule_version=rubric.DEFAULT_RULE_VERSION),
+            question_source="none")
+        excerpt, source = "", ""
+        try:
+            excerpt, source = find_excerpt(topic)
+        except Exception:
+            logger.exception("모르겠어 자료 발췌 실패: %s", topic)
+        excerpt = excerpt_text.usable(excerpt)
+        shown = (f'자료에는 이렇게 있어. "{excerpt}"' + (f" ({source})" if source else "")
+                 if excerpt else "자료에 없음.")
+        return _move_on(state, topic, next_topic, wording, outcome="skip", weak=asked_dims,
+                        lead=f"{followup.feedback_line('', asked_dims)} {shown}")
+
+    def _next_topic(state, topic, next_topic):
+        """다음 주제 — 기록도 🌱도 없이 건너뛴다. 리포트에는 '다루지 못한 주제'로만 남는다."""
+        pending = [t for t in state["pending"] if t != topic]
+        out = {"pending": pending, "skipped_topics": list(state.get("skipped_topics") or []) + [topic],
+               "current_explanation": "", "ladder_step": 0, "asked_dim": None, "asked_questions": [],
+               "empty_nudges": 0, "shown_excerpt": False, "topic_start": len(state["messages"])}
+        if not pending:
+            return _finish(state, out)
+        question, dims = rubric.next_topic_question(next_topic)
+        out["required_dims"] = list(dims)
+        out["messages"] = [AIMessage(question)]
+        return out
+
+    def _end(state):
+        """세션 끝내기 — 말하던 주제는 🌱로, 아직 안 다룬 주제는 '다루지 못한 주제'로."""
+        pending = list(state["pending"])
+        out = {"skipped_topics": list(state.get("skipped_topics") or []), "answered": list(state["answered"]),
+               "seedlings": list(state["seedlings"])}
+        if pending and state.get("current_explanation"):
+            out["seedlings"].append({"topic": topic_rules.canonical(pending[0]),
+                                     "user_wording": state["current_explanation"],
+                                     "weak": list(state.get("required_dims") or [])})
+            pending = pending[1:]
+        out["skipped_topics"] += pending
+        return _finish(state, out)
+
+    def _park_question(state, current_topic, next_topic, name, last_user_msg):
+        """세션 중 다른 개념을 물었다 — 채점하지 않고 메모해 둔다. 지금 주제를 물었으면 힌트와 같다."""
+        if not name or topic_rules.in_text(current_topic, name) or topic_rules.in_text(name, current_topic):
+            out = _hint(state, current_topic, next_topic)
+            for m in out.get("messages", []):
+                m.additional_kwargs["held"] = True
+            return out
+        noted = list(state.get("noted") or [])
+        if name not in noted:
+            noted.append(name)
+        question = _last_question(state["messages"])
+        return {"noted": noted, "messages": [AIMessage(
+            f"'{name}'은(는) 세션 끝나고 이어서 하자 — 메모해 뒀어.\n\n{question}",
+            additional_kwargs={"held": True})]}
+
+    def study_node(state: StudySessionState, config=None):
+        action = ((config or {}).get("configurable") or {}).get("action")
         last_user_msg = state["messages"][-1].content
         pending = state["pending"]
         current_topic = pending[0]
         next_topic = pending[1] if len(pending) > 1 else None
+        if action == "end":
+            return _end(state)
+        if action == "next":
+            return _next_topic(state, current_topic, next_topic)
+        if action == "skip":
+            return _give_up(state, current_topic, next_topic, last_user_msg)
+        if action == "hint":
+            return _hint(state, current_topic, next_topic)
         prior_explanation = state.get("current_explanation", "")
         step = state.get("ladder_step", 0)
         asked = list(state.get("asked_questions") or [])
@@ -194,6 +300,13 @@ def make_study_node(judge_llm, gen_llm, search_sources, search_excerpt=None):
         # 자료 발췌를 보여준 직후(2칸 이후)의 짧은 지적("그건 논문 제목이야")은 답이 아니다.
         reaction = followup.classify_reply(
             last_user_msg, shown_material=shown_excerpt and step >= followup.HINT_STEP)
+        if reaction == "end":   # 손으로 친 "그만" — 끝내기 버튼과 같다
+            return _end(state)
+        if action != "answer" and not reaction:
+            # 입력창의 말은 늘 답이다. 요청 꼬리로 끝나는 짧은 말만 질문으로 따로 본다.
+            name = topic_rules.asked_about(last_user_msg)
+            if name is not None:
+                return _park_question(state, current_topic, next_topic, name, last_user_msg)
 
         # 판정에는 **이 주제를 연 질문부터**의 대화만 준다. 20개 창을 그대로 주면 앞 주제의
         # 답("모르겠ㅇ")이 이번 주제의 hedge 근거로 인용된다(2026-12-10 attempts 10).
@@ -217,19 +330,7 @@ def make_study_node(judge_llm, gen_llm, search_sources, search_excerpt=None):
                                 prior_explanation or last_user_msg, outcome="partial",
                                 weak=asked_dims,
                                 lead=followup.feedback_line("", asked_dims))
-            dim = followup.pick_dim(asked_dims, last_dim)
-            text, written_by, excerpt_path, shown = _ask(
-                current_topic, next_q_step, dim, quote="",
-                learner_words=prior_explanation, asked=asked)
-            if text is None:
-                return _move_on(state, current_topic, next_topic,
-                                prior_explanation or last_user_msg, outcome="partial",
-                                weak=asked_dims,
-                                lead=f"{followup.feedback_line('', asked_dims)} "
-                                     f"{followup.NO_MATERIAL_MESSAGE}")
-            return {"ladder_step": next_q_step, "asked_dim": dim, "empty_nudges": 0,
-                    "asked_questions": asked + [text], "messages": [AIMessage(text)],
-                    "shown_excerpt": shown_excerpt or shown}
+            return _descend(state, current_topic, next_topic, next_q_step, learner_words=prior_explanation)
 
         # "방금 설명했잖아" — 새 설명이 아니다. 누적된 답을 다시 판정하고, 그 말을 기록에
         # 섞지 않는다. 사용자에게는 먼저 인정하고 나서 **다른** 질문으로 넘어간다.
@@ -270,7 +371,16 @@ def make_study_node(judge_llm, gen_llm, search_sources, search_excerpt=None):
             logger.exception("judge 전부 실패 — attempt %s를 재판정 큐에 넣는다", attempt_id)
             jobs.enqueue(catalog.DEFAULT_USER_ID, "rejudge", {"attempt_id": attempt_id},
                          dedup_key=f"rejudge:{attempt_id}", priority=jobs.PRIORITY_INTERACTIVE)
-            return _unjudged_turn(state, current_topic, next_topic)
+            pending_left = [t for t in state["pending"] if t != current_topic]
+            out = {"pending": pending_left, "current_explanation": "", "ladder_step": 0,
+                   "asked_dim": None, "asked_questions": [], "empty_nudges": 0,
+                   "shown_excerpt": False, "topic_start": len(state["messages"])}
+            if not pending_left:
+                return _finish(state, out, JUDGE_UNAVAILABLE_MESSAGE)
+            question, dims = rubric.next_topic_question(next_topic)
+            out["required_dims"] = list(dims)
+            out["messages"] = [AIMessage(f"{JUDGE_UNAVAILABLE_MESSAGE} {question}")]
+            return out
 
         result = decide(observation, step, current_topic, next_topic, full_explanation,
                         rule_version=rubric.DEFAULT_RULE_VERSION,
@@ -334,46 +444,34 @@ def make_study_node(judge_llm, gen_llm, search_sources, search_excerpt=None):
                         next_question=out["messages"][0].content, question_source="template")
         return out
 
-    def finalize_node(state: StudySessionState):
-        enriched_seedlings = []
-        for s in state["seedlings"]:
-            try:
-                paths = search_sources(s["topic"])
-            except Exception:
-                logger.exception("seedling 근거 검색 실패: %s", s["topic"])
-                paths = []
-            enriched_seedlings.append({**s, "source_paths": paths})
-
-        topics = [a["topic"] for a in state["answered"]] + [s["topic"] for s in state["seedlings"]]
-        payload = {
-            "topic": state.get("umbrella") or ", ".join(topics),
-            "learned": serialize_for_daily_note(
-                {"answered": state["answered"], "seedlings": enriched_seedlings}
-            ),
-            "related_concepts": topics,
-            "seedlings": [s["topic"] for s in state["seedlings"]],
-        }
-        raw_path = save_raw_session(**payload)
-
-        try:
-            path = write_daily_note(**payload)
-            return {
-                "awaiting_finalize": False,
-                "round_start": len(state["messages"]) + 1,
-                "saved_documents": [{"type": "dailynote", "file_name": path.name}],
-                "messages": [AIMessage(f"오늘 학습 정리 끝, {path.name}으로 저장했어요")],
-            }
-        except Exception:
-            logger.exception("write_daily_note 실패 — 원본은 %s에 보존됨", raw_path.name)
-
-        return {
-            "awaiting_finalize": False,
-            "saved_documents": [{"type": "dailynote_raw", "file_name": raw_path.name}],
-            "messages": [AIMessage(
-                f"오늘 답변은 저장했는데({raw_path.name}) 노트 정리에는 실패했어요. "
-                "잠시 후 다시 시도해주세요"
-            )],
-        }
+    def begin_node(state: StudySessionState, config=None):
+        """인출 세션의 시작. 오늘 한 공부에서 주제를 뽑거나(회고 입력), 주제가 이미 정해졌다("내 말로 설명해보기")."""
+        cfg = (config or {}).get("configurable") or {}
+        last_user_msg = state["messages"][-1].content
+        explain_topic = cfg.get("action") == "explain_this"
+        if explain_topic:
+            names, umbrella = topic_rules.clean_topics([cfg.get("topic") or ""]), ""
+        else:
+            messages = TOPIC_EXTRACT_PROMPT.invoke({"conversation": f"human: {last_user_msg}"}).to_messages()
+            topics = topic_extractor.invoke(messages)
+            # 학습자가 쓴 말에 없는 주제는 추출기가 지어낸 것이다 — 받지 않는다.
+            names = topic_rules.grounded(topic_rules.clean_topics(topics.topics), last_user_msg)
+            umbrella = topics.umbrella
+        if not names:
+            return {"messages": [AIMessage(NO_TOPIC_MESSAGE if not explain_topic
+                                           else "주제를 못 뽑았어요. 설명해볼 주제를 직접 말해줄래요?")]}
+        session = new_session(names, umbrella)
+        out = {**session, "noted": [], "skipped_topics": [], "current_explanation": "",
+               "ladder_step": 0, "asked_dim": None, "asked_questions": [], "empty_nudges": 0,
+               "shown_excerpt": False, "topic_start": len(state["messages"]), "selected_topics": None}
+        if not explain_topic:
+            out["awaiting_topic_confirm"] = True
+            out["messages"] = [AIMessage("오늘 학습한 내용에서 주제를 찾았어요. 세션에 포함할 주제를 확인해주세요.")]
+            return out
+        question, dims = recall_question(session["pending"][0])
+        out.update({"required_dims": list(dims), "awaiting_topic_confirm": False,
+                    "messages": [AIMessage(question)]})
+        return out
 
     def confirm_topics_node(state: StudySessionState):
         selected = state.get("selected_topics")
@@ -400,48 +498,4 @@ def make_study_node(judge_llm, gen_llm, search_sources, search_excerpt=None):
             "messages": [AIMessage(question)],
         }
 
-    def confirm_finalize_node(state: StudySessionState):
-        last_user_msg = state["messages"][-1].content
-        if topic_rules.refuses_to_save(last_user_msg):
-            # 저장하지 않는다. 세션을 비워 두면 다음에 새 주제를 말할 때 새 라운드가 열린다.
-            return {"awaiting_finalize": False, "answered": [], "seedlings": [], "umbrella": "",
-                    "round_start": len(state["messages"]) + 1,   # 이 답 뒤의 말만 새 주제 추출에 쓴다
-                    "messages": [AIMessage("알겠어, 저장 안 할게. 다른 주제로 이어가려면 말해줘.")]}
-        messages = TOPIC_EXTRACT_PROMPT.invoke({"conversation": f"human: {last_user_msg}"}).to_messages()
-        topics = topic_extractor.invoke(messages)
-
-        # 이번 세션에서 이미 판정 끝난 토픽은 새 주제가 아니다. 이름은 늘 정리된 모양으로 본다
-        # (예전 체크포인트에 "Rope에 대해 배웠어" 같은 원문이 남아 있을 수 있다).
-        done = {topic_rules.canonical(a["topic"]) for a in state["answered"]} \
-            | {topic_rules.canonical(s["topic"]) for s in state["seedlings"]}
-        # 학습자가 이번 세션에서 한 설명. 거기서 떠온 구절은 주제가 아니다.
-        said = " ".join([a["explanation"] for a in state["answered"]]
-                        + [s["user_wording"] for s in state["seedlings"]])
-        # 추출기가 지어낸 주제는 받지 않는다 — 학습자가 이 답에서 실제로 쓴 이름만 새 주제가 된다.
-        named = topic_rules.grounded(topic_rules.clean_topics(topics.topics, said), last_user_msg)
-        # "Transformer"와 "Transformers"는 같은 주제다 — 철자만 달라 다시 묻지 않는다.
-        fresh = [t for t in named if not any(topic_rules.same_topic(t, d) for d in done)]
-
-        if not fresh:
-            # 이미 끝낸 주제를 다시 말했다면("Transformers에 대해 설명해줘") 저장 확인으로 넘기지도,
-            # 조용히 저장하지도 않고 알려준다. 추출기가 아무것도 못 찾은 경우에도 말에서 직접 본다.
-            # 다만 저장해 달라는 말이 같이 있으면("Transformers 노트로 저장해줘") 바로 저장한다.
-            again = topic_rules.mentioned(sorted(done), last_user_msg)
-            if again and not topic_rules.asks_to_save(last_user_msg):
-                names = ", ".join(again)
-                return {"messages": [AIMessage(
-                    f"{names}{followup.particle(again[-1], '은', '는')} 방금 했어. 저장할까?")]}
-            return finalize_node(state)
-
-        question, dims = recall_question(fresh[0])
-        return {
-            "pending": fresh,
-            "required_dims": list(dims),
-            "umbrella": state.get("umbrella") or topics.umbrella,
-            "awaiting_finalize": False,
-            "ladder_step": 0, "asked_dim": None, "asked_questions": [], "empty_nudges": 0,
-            "shown_excerpt": False, "topic_start": len(state["messages"]),
-            "messages": [AIMessage(question)],
-        }
-
-    return study_node, finalize_node, confirm_finalize_node, confirm_topics_node
+    return study_node, begin_node, confirm_topics_node

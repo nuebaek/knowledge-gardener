@@ -11,9 +11,8 @@ import pytest
 from app.core import catalog
 from app.eval import turn_baseline as tb
 from app.rag.graph import build_agent_graph
-from app.rag.tools import make_tools
 
-from tests.test_agent_graph import FakeLLM, _FakeQAGraph, _FakeWriterLLM
+from tests.test_agent_graph import FakeLLM, _FakeQAGraph
 
 
 # ---------------- 백분위 · 요약 ----------------
@@ -112,13 +111,8 @@ def test_dry_run_prints_estimate_and_stops(capsys):
 
 @pytest.fixture
 def fake_graph(isolated_writer, monkeypatch):
-    from app.writer import writer
-
-    monkeypatch.setattr(writer, "default_llm", lambda: _FakeWriterLLM())
-    llm = FakeLLM(topics=["역전파", "합성곱 신경망"], umbrella="신경망",
-                  tool_plan={"오늘": ("write_daily", {})})
-    return build_agent_graph(llm=llm, tools=make_tools(llm=llm, qa_graph=_FakeQAGraph()),
-                             search_sources=lambda t: [], judge_llm=llm)
+    llm = FakeLLM(topics=["역전파", "합성곱 신경망"], umbrella="신경망")
+    return build_agent_graph(llm=llm, qa_graph=_FakeQAGraph(), judge_llm=llm)
 
 
 def test_run_scenarios_fills_spans_and_calls(fake_graph):
@@ -185,7 +179,7 @@ def test_format_latency_table_includes_turn_and_nodes(fake_graph):
 
     table = tb.format_latency_table(tb.compute_metrics(turn_ms, nodes, calls))
 
-    assert "턴 전체" in table and "p95" in table and "agent" in table
+    assert "턴 전체" in table and "p95" in table and "begin" in table
 
 
 def test_failing_turn_does_not_abort_the_run(fake_graph, monkeypatch, capsys):
@@ -211,7 +205,7 @@ def test_failed_turn_is_excluded_from_latency_but_counted(monkeypatch, capsys):
     fast_failure = tb.Turn("즉시 429")
     scenario = tb.Scenario(name="one_fails", turns=(slow_turn, fast_failure), budget_calls=2)
 
-    def _converse(graph, message, thread_id, selected=None, turn_id=None):
+    def _converse(graph, message, thread_id, selected=None, turn_id=None, mode="qa"):
         if message == fast_failure.message:
             raise RuntimeError("429 Too Many Requests")  # 즉시 반환
         time.sleep(0.05)  # 성공한 턴은 측정 가능한 시간을 쓴다

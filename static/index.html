@@ -12,7 +12,6 @@
   <link rel="stylesheet" as="style" crossorigin
     href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.css" />
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css" />
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/mind-elixir/dist/MindElixir.css" />
   <link rel="stylesheet" href="/style.css" />
 </head>
 
@@ -93,18 +92,31 @@
                   <path class="sprout-mound" d="M8 58q16-3.5 32 0" />
                   <path class="sprout-ground" d="M4 58h40" />
                 </svg>
-                <p class="empty-text">질문하거나, 오늘 배운 내용을 정리해보세요.</p>
-                <p class="empty-hint">근거가 있으면 답하고, 기록할 내용이면 저장해둡니다. 오른쪽의 "이렇게 써보세요"도 참고하세요.</p>
+                <p class="empty-text">오늘은 뭘 해볼까요?</p>
+                <div class="entrances" id="entrances">
+                  <button type="button" class="entrance entrance-primary" data-mode="recall">오늘 공부한 거 설명하기</button>
+                  <button type="button" class="entrance" data-mode="qa">자료에 물어보기</button>
+                </div>
               </div>
             </div>
           </main>
 
-          <div class="examples" id="examples" role="group" aria-label="질문 예시" hidden></div>
+          <div class="session-bar" id="session-bar" role="group" aria-label="인출 세션" hidden>
+            <span class="session-bar-label" id="session-bar-label"></span>
+            <span class="session-bar-actions">
+              <button type="button" class="chip-example" data-action="hint">힌트 보기</button>
+              <button type="button" class="chip-example" data-action="skip">모르겠어</button>
+              <button type="button" class="chip-example" data-action="next">다음 주제</button>
+              <button type="button" class="chip-example" data-action="end">세션 끝내기</button>
+            </span>
+          </div>
+
+          <div class="examples" id="examples" role="group" aria-label="입력 예시" hidden></div>
 
           <form class="composer" id="composer" autocomplete="off">
             <label class="sr-only" for="message">메시지 입력</label>
             <div class="prompt-bar">
-              <textarea id="message" name="message" placeholder="질문 또는 오늘 배운 내용" rows="1" required></textarea>
+              <textarea id="message" name="message" placeholder="위에서 입구를 골라주세요" rows="1" required></textarea>
               <button type="submit" id="submit-btn" aria-label="보내기">↑</button>
             </div>
           </form>
@@ -123,10 +135,9 @@
           <div class="chat-aside-section" id="chat-aside-guide-section">
             <p class="chat-aside-title">💡 이렇게 써보세요</p>
             <div class="chat-aside-guide">
-              <p>질문하면 학습 자료를 근거로 답해요.</p>
-              <p>오늘 배운 내용을 말하면 인출 세션을 시작해요. 오늘 회고도 남길 수 있어요.</p>
-              <p>오늘 학습 내용이 끝나면 마인드맵으로 만들어달라고 해보세요.</p>
-              <p>문서함에서 저장된 기록을 언제든 다시 볼 수 있어요.</p>
+              <p>"자료에 물어보기"는 학습 자료를 근거로 답해요.</p>
+              <p>"오늘 공부한 거 설명하기"는 내 말로 설명하는 인출 세션이에요. 세션 중에는 입력창의 말이 늘 답이에요.</p>
+              <p>세션이 끝나면 리포트가 문서함에 저장돼요.</p>
             </div>
             <p class="chat-aside-warning" role="note">
               현재 데이터는 <strong>모든 사용자에게 공유</strong>됩니다. 개인정보나 민감한 내용은 넣지 마세요.
@@ -181,21 +192,6 @@
   <script src="https://cdn.jsdelivr.net/npm/dompurify@3.0.6/dist/purify.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/contrib/auto-render.min.js"></script>
-  <script type="module">
-    // mind-elixir is ESM-only, unlike the other UMD CDN libs above — loaded via
-    // dynamic import inside this function so it only downloads when actually used.
-    window.renderMindmapInto = async function (container, plaintext) {
-      const [{ default: MindElixir }, { plaintextToMindElixir }] = await Promise.all([
-        import("https://cdn.jsdelivr.net/npm/mind-elixir/dist/MindElixir.js"),
-        import("https://cdn.jsdelivr.net/npm/mind-elixir/dist/PlaintextConverter.js"),
-      ]);
-      const data = plaintextToMindElixir(plaintext);
-      const mind = new MindElixir({ el: container, direction: MindElixir.SIDE });
-      mind.init(data);
-      mind.scaleFit(); // not sized to the container right after init otherwise
-      return mind;
-    };
-  </script>
   <script src="/app.js"></script>
 </body>
 

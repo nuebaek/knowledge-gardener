@@ -125,6 +125,7 @@ META_MARKERS = ("설명했", "설명 했", "설명한거", "설명한 거", "말
                 "방금 말", "아까 말", "했잖아", "했는데 방금", "말한건", "말한 건")
 # 포기 신호. 내용을 담은 긴 문장은 제외한다(그건 그냥 답이고 judge의 hedged가 잡는다).
 # 질문에 "아니" 한 마디만 온 것도 모른다는 뜻이다. 문장 안의 "아니"는 답의 일부라 통째로 같을 때만 본다.
+END_EXACT = frozenset("그만 그만할래 그만할게 끝 끝낼래 끝낼게 종료".split())   # 손으로 친 세션 끝내기
 GIVE_UP_EXACT = frozenset("아니 아뇨 아니요 아니오 아니야 아냐".split())
 GIVE_UP_MARKERS = ("몰라", "모르겠", "모름", "기억 안", "기억안", "패스", "넘어가", "스킵")
 # 표지를 떼고 남은 말이 이보다 길면 내용이 있는 것이다 — 메타·포기 신호가 아니라 답이다.
@@ -545,7 +546,7 @@ def is_pushback(text: str) -> bool:
 
 
 def classify_reply(text: str, *, shown_material: bool = False) -> str:
-    """"" (보통 답) · empty(내용 0) · meta("설명했잖아", 보여준 자료를 짚는 지적) · give_up("몰라").
+    """"" (보통 답) · empty(내용 0) · meta("설명했잖아", 보여준 자료를 짚는 지적) · give_up("몰라") · end("그만").
     판정 LLM 앞에서 돈다. shown_material: 방금 질문이 자료 발췌를 보여줬나.
 
     메타·포기로 보는 것은 **표지를 떼면 남는 말이 거의 없을 때**뿐이다. "아까 말했잖아,
@@ -560,6 +561,8 @@ def classify_reply(text: str, *, shown_material: bool = False) -> str:
         return "meta"
     if shown_material and is_pushback(raw):
         return "meta"
+    if stripped in END_EXACT:
+        return "end"
     if stripped in GIVE_UP_EXACT:
         return "give_up"
     if len(stripped) <= GIVE_UP_MAX_LEN and any(m in raw for m in GIVE_UP_MARKERS):

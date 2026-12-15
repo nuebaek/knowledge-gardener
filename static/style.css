@@ -878,23 +878,6 @@ select {
   animation: railPulse 1.3s ease-in-out infinite;
 }
 
-.kind-mindmap .rail-dot {
-  background: var(--moss);
-}
-
-.kind-mindmap .turn-label {
-  color: var(--moss);
-}
-
-.mindmap-mount {
-  height: 28rem;
-  background: var(--bg-raised);
-  border: 1px solid var(--rule);
-  border-radius: var(--radius-card);
-  box-shadow: var(--shadow-raised);
-  overflow: hidden;
-}
-
 @keyframes railPulse {
   0%, 80%, 100% {
     opacity: 0.3;
@@ -2863,4 +2846,58 @@ select {
   cursor: pointer;
   font-size: 0.9rem;
   line-height: 1;
+}
+
+/* 입구 · 세션 바 — 모드는 버튼으로 고른다 */
+.entrances {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 1rem;
+}
+
+.entrance {
+  font-family: var(--sans);
+  font-size: var(--text-sm);
+  color: var(--ink);
+  background: var(--bg-raised);
+  border: 1px solid var(--rule-strong);
+  border-radius: 0.75rem;
+  padding: 0.75rem 1.1rem;
+  cursor: pointer;
+}
+
+.entrance-primary {
+  color: var(--moss);
+  background: var(--moss-soft);
+  border-color: var(--moss);
+}
+
+.session-bar {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 1rem;
+  max-width: 56rem;
+  margin: 0 auto;
+  padding: 0 clamp(1.25rem, 4vw, 2.5rem) 0.5rem;
+  font-family: var(--sans);
+  font-size: var(--text-sm);
+  color: var(--moss);
+}
+
+.session-bar[hidden],
+.entrances[hidden] {
+  display: none;
+}
+
+.session-bar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.turn-actions {
+  padding: 0.75rem 0 0;
 }

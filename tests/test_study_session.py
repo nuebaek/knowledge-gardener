@@ -75,7 +75,7 @@ def test_session_not_complete_until_all_topics_addressed():
 
 # --- study_node: LLM(MagicMock)이 낸 결과를 받아 상태에 적재하는 노드 로직 ------
 from app.schemas.rag import DimScore, RubricResult  # noqa: E402
-from app.rag.nodes import FINALIZE_CONFIRM_MESSAGE, make_study_node  # noqa: E402
+from app.rag.nodes import make_study_node  # noqa: E402
 
 
 def _rubric(depth=(2, 2, 0, 0), hedged=False, skipped=False):
@@ -93,7 +93,7 @@ def _study_node_with(rubric: RubricResult):
     gen_llm(토픽 추출용)은 이 테스트들이 안 건드리니 같은 mock을 재사용."""
     llm = MagicMock()
     llm.with_structured_output.return_value.invoke.return_value = rubric
-    study_node, _, _, _ = make_study_node(llm, llm, search_sources=lambda topic: [])
+    study_node, *_ = make_study_node(llm, llm)
     return study_node
 
 
@@ -101,7 +101,7 @@ def _study_node_with_sequence(rubrics: list[RubricResult]):
     """호출마다 rubrics를 순서대로 내는 fake LLM으로 study_node를 만든다(다회 라운드 테스트용)."""
     llm = MagicMock()
     llm.with_structured_output.return_value.invoke.side_effect = rubrics
-    study_node, _, _, _ = make_study_node(llm, llm, search_sources=lambda topic: [])
+    study_node, *_ = make_study_node(llm, llm)
     return study_node
 
 
@@ -130,9 +130,8 @@ def test_study_node_sends_dont_know_to_the_hint_step_not_to_the_next_topic():
     assert "pending" not in out               # 주제를 닫지 않았다
 
 
-def test_study_node_asks_finalize_confirmation_on_last_topic():
-    """마지막 토픽이면: 바로 저장하지 않고 "정리할까요?" 확인부터 묻는다(awaiting_finalize=True).
-    (곧장 저장하면 사용자가 더 얘기하고 싶어도 끊겨버리는 문제가 된다.)"""
+def test_study_node_ends_with_a_report_on_last_topic(isolated_writer):
+    """마지막 토픽이면 저장 여부를 묻지 않고 곧장 🌱 리포트로 끝난다."""
     study_node = _study_node_with(_rubric(skipped=True))
     state = {"messages": [HumanMessage("모르겠어")], "ladder_step": 3,
              "pending": ["레이어 캐시"], "answered": [], "seedlings": []}
@@ -143,8 +142,9 @@ def test_study_node_asks_finalize_confirmation_on_last_topic():
     # 아무것도 관찰되지 않은 포기 — 요구한 것 전부가 "빠진 것"으로 남아야 복습이 집어낸다
     assert out["seedlings"] == [{"topic": "레이어 캐시", "user_wording": "모르겠어",
                                  "weak": ["definition", "mechanism"]}]
-    assert out["awaiting_finalize"] is True
-    assert out["messages"][0].content.endswith(FINALIZE_CONFIRM_MESSAGE)
+    assert out["messages"][0].additional_kwargs["kind"] == "report"
+    assert "저장할까요" not in out["messages"][0].content
+    assert [d["type"] for d in out["saved_documents"]] == ["dailynote"]
     assert is_complete(out) is True
 
 
@@ -223,202 +223,30 @@ def test_confident_but_hedged_deep_explanation_still_goes_to_seedling():
     assert out["seedlings"][0]["topic"] == "LoRA"
 
 
-# --- confirm_finalize_node: "정리해서 저장할까요?"에 대한 답 처리 -----------------
-from app.schemas.rag import TopicList                                    # noqa: E402
+# --- 리포트 -------------------------------------------------------------------
 
-
-def _confirm_finalize_node_with(extracted: TopicList, write_daily_note):
-    """토픽 추출기가 extracted를 내도록 고정한 fake LLM으로 confirm_finalize_node를 만든다."""
-    llm = MagicMock()
-    llm.with_structured_output.return_value.invoke.return_value = extracted
-    _, _, confirm_finalize_node, _ = make_study_node(llm, llm, search_sources=lambda topic: [])
-    return confirm_finalize_node
-
-
-def _finished_session_state(reply: str):
-    """세 토픽을 다 다루고 awaiting_finalize 상태에서 reply를 받은 상태."""
-    return {
-        "messages": [
-            HumanMessage("오늘 Transformer 공부했어. self attention, positional encoding, multi head attention"),
-            AIMessage(FINALIZE_CONFIRM_MESSAGE),
-            HumanMessage(reply),
-        ],
-        "pending": [],
-        "answered": [{"topic": "self attention", "explanation": "Query/Key/Value로 관련도를 계산해"}],
-        "seedlings": [
-            {"topic": "positional encoding", "user_wording": "모르겠어"},
-            {"topic": "multi head attention", "user_wording": "잘 모르겠어"},
-        ],
-        "umbrella": "Transformer",
-    }
-
-
-def test_confirm_finalize_saves_when_user_says_yes(tmp_path, monkeypatch):
-    """회귀: "응 저장해줘"에 저장이 실행돼야 한다.
-
-    대화 전체를 토픽 추출기에 넣던 시절에는 세션을 시작시킨 발화가 매번 재추출돼서
-    topics가 비지 않았고, 저장 대신 이미 끝낸 첫 토픽(self attention)을 다시 물었다.
-    """
-    saved = []
-    monkeypatch.setattr("app.rag.nodes.save_raw_session", lambda **kw: tmp_path / "raw.md")
-    monkeypatch.setattr("app.rag.nodes.write_daily_note",
-                        lambda **kw: saved.append(kw) or (tmp_path / "transformer.md"))
-
-    # 추출기가 "응 저장해줘"에서 아무 주제도 못 찾는 정상 케이스
-    llm = MagicMock()
-    extractor = llm.with_structured_output.return_value
-    extractor.invoke.return_value = TopicList(topics=[], umbrella="")
-    _, _, node, _ = make_study_node(llm, llm, search_sources=lambda topic: [])
-
-    out = node(_finished_session_state("응 저장해줘"))
-
-    assert out["awaiting_finalize"] is False
-    assert out["saved_documents"] == [{"type": "dailynote", "file_name": "transformer.md"}]
-    assert "저장했어요" in out["messages"][0].content
-    assert "pending" not in out                      # 새 세션을 열지 않는다
-
-    # 추출기에 들어간 건 사용자의 답 한 줄뿐 — 세션을 시작시킨 발화가 섞이면 안 된다.
-    prompt_text = str(extractor.invoke.call_args.args[0])
-    assert "응 저장해줘" in prompt_text
-    assert "오늘 Transformer 공부했어" not in prompt_text
-
-
-def test_confirm_finalize_ignores_already_covered_topics(tmp_path, monkeypatch):
-    """추출기가 이미 다룬 토픽을 뱉어도(짧은 답변에서 흔함) 재질문하지 않고 저장한다."""
-    monkeypatch.setattr("app.rag.nodes.save_raw_session", lambda **kw: tmp_path / "raw.md")
-    monkeypatch.setattr("app.rag.nodes.write_daily_note", lambda **kw: tmp_path / "transformer.md")
-
-    node = _confirm_finalize_node_with(
-        TopicList(topics=["self attention", "positional encoding"], umbrella="Transformer"), None)
-    out = node(_finished_session_state("응 저장해줘"))
-
-    assert out["saved_documents"] == [{"type": "dailynote", "file_name": "transformer.md"}]
-    assert "pending" not in out
-
-
-def test_confirm_finalize_continues_session_on_new_topic(tmp_path):
-    """"더 이야기하고 싶은 게 있으면" 경로: 새 주제를 말하면 저장 대신 세션을 이어간다."""
-    node = _confirm_finalize_node_with(
-        TopicList(topics=["residual connection"], umbrella="Transformer"), None)
-    out = node(_finished_session_state("아 맞다 residual connection도 배웠어"))
-
-    question, dims = recall_question("residual connection")
-    assert out["pending"] == ["residual connection"]
-    assert out["awaiting_finalize"] is False
-    assert out["messages"][0].content == question  # LLM이 아니라 템플릿이 쓴 문장
-    assert out["required_dims"] == list(dims)
-    assert "saved_documents" not in out
-
-
-def test_daily_note_shows_weak_dims_of_seedling_in_korean():
-    from app.rag.study_session import serialize_for_daily_note
+def test_the_report_names_what_was_missing_in_korean_with_the_material():
+    from app.rag.study_session import build_report
 
     state = new_session(["Docker"])
     state = apply_verdict(state, "Docker", "partial", "이미지로 배포", weak=["mechanism", "connection"])
+    state["noted"] = ["Kubernetes"]
+    state["skipped_topics"] = ["네트워크"]
 
-    note = serialize_for_daily_note(state)
-    assert "- Docker: 이미지로 배포" in note
-    assert "약한 부분: 원리, 연결" in note
+    title, body, _ = build_report(state, {"Docker": ("컨테이너는 이미지로 만든다", "data/processed/docker.md")})
 
-
-# --- 마무리 질문 뒤 이미 끝낸 주제를 다시 말했을 때 (2026-12-11 오너 로컬 테스트) -------
-
-def _transformers_done_state(reply: str):
-    return {
-        "messages": [
-            HumanMessage("Transformers에 대해 설명해줘"),
-            AIMessage(FINALIZE_CONFIRM_MESSAGE),
-            HumanMessage(reply),
-        ],
-        "pending": [],
-        "answered": [],
-        "seedlings": [{"topic": "Transformers", "user_wording": "selfattention으로 단어간 관계를 계산"}],
-        "umbrella": "",
-    }
+    assert title == "Docker"
+    assert "**Docker** — 빠진 것: 원리, 연결" in body
+    assert '자료: "컨테이너는 이미지로 만든다" (data/processed/docker.md)' in body
+    assert "### 다루지 못한 주제\n- 네트워크" in body and "### 메모한 개념\n- Kubernetes" in body
 
 
-def test_an_invented_topic_does_not_open_a_new_round(tmp_path, monkeypatch):
-    """"Transformers에 대해 설명해줘"에서 추출기가 "파인튜닝"을 지어냈고, 봇은 파인튜닝을 물었다."""
-    saved = []
-    monkeypatch.setattr("app.rag.nodes.save_raw_session", lambda **kw: saved.append(kw) or tmp_path / "raw.md")
-    monkeypatch.setattr("app.rag.nodes.write_daily_note", lambda **kw: saved.append(kw) or tmp_path / "n.md")
+def test_the_report_says_when_the_material_has_nothing():
+    from app.rag.study_session import build_report
 
-    for extracted in (["파인튜닝"], ["파인튜닝", "Transformers"], ["Transformers"],
-                      ["Transformer"], ["transformers"], []):   # 철자만 다른 것도 같은 주제
-        node = _confirm_finalize_node_with(TopicList(topics=extracted, umbrella="Transformers"), None)
-        out = node(_transformers_done_state("Transformers에 대해 설명해줘"))
+    state = apply_verdict(new_session(["Docker"]), "Docker", "skip", "모르겠어", weak=["definition"])
 
-        assert "pending" not in out, extracted                  # 새 주제를 열지 않는다
-        assert "파인튜닝" not in out["messages"][0].content
-        # 조용히 저장하지도 않고, 이미 했다고 알려준다
-        assert out["messages"][0].content == "Transformers는 방금 했어. 저장할까?"
-        assert "saved_documents" not in out and "awaiting_finalize" not in out
-    assert saved == []
-
-
-def test_a_real_new_topic_is_still_taken_even_with_a_different_spelling(tmp_path):
-    node = _confirm_finalize_node_with(
-        TopicList(topics=["Residual Connection"], umbrella="Transformer"), None)
-    out = node(_finished_session_state("아 맞다 residual-connection도 배웠어"))
-    assert out["pending"] == ["Residual Connection"]
-
-
-def test_saying_yes_after_the_notice_still_saves(tmp_path, monkeypatch):
-    monkeypatch.setattr("app.rag.nodes.save_raw_session", lambda **kw: tmp_path / "raw.md")
-    monkeypatch.setattr("app.rag.nodes.write_daily_note", lambda **kw: tmp_path / "t.md")
-    node = _confirm_finalize_node_with(TopicList(topics=[], umbrella=""), None)
-    out = node(_transformers_done_state("응 저장해줘"))
-    assert out["saved_documents"] == [{"type": "dailynote", "file_name": "t.md"}]
-
-
-def test_a_request_to_save_saves_even_if_it_names_a_finished_topic(tmp_path, monkeypatch):
-    """"Transformers 노트로 저장해줘"는 저장이고, "Transformers에 대해 설명해줘"는 방금 했다는 알림이다."""
-    monkeypatch.setattr("app.rag.nodes.save_raw_session", lambda **kw: tmp_path / "raw.md")
-    monkeypatch.setattr("app.rag.nodes.write_daily_note", lambda **kw: tmp_path / "t.md")
-    node = _confirm_finalize_node_with(TopicList(topics=["Transformers"], umbrella=""), None)
-
-    for reply in ("Transformers 노트로 저장해줘", "응 Transformers 저장해", "저장"):
-        out = node(_transformers_done_state(reply))
-        assert out["saved_documents"] == [{"type": "dailynote", "file_name": "t.md"}], reply
-
-    out = node(_transformers_done_state("Transformers에 대해 설명해줘"))
-    assert out["messages"][0].content == "Transformers는 방금 했어. 저장할까?"
-    assert "saved_documents" not in out
-
-    # 거절은 저장이 아니다
-    out = node(_transformers_done_state("Transformers는 저장하지 마"))
-    assert "saved_documents" not in out
-
-
-# --- 2026-12-11 오너 로컬 테스트(2855004): 거절, 정리 안 된 이름 ------------------------
-
-def test_refusing_to_save_does_not_save_and_the_next_topic_starts_a_new_round(tmp_path, monkeypatch):
-    saved = []
-    monkeypatch.setattr("app.rag.nodes.save_raw_session", lambda **kw: saved.append(kw) or tmp_path / "raw.md")
-    monkeypatch.setattr("app.rag.nodes.write_daily_note", lambda **kw: saved.append(kw) or tmp_path / "n.md")
-    node = _confirm_finalize_node_with(TopicList(topics=["RoPE"], umbrella=""), None)
-
-    for reply in ("아니", "아니요", "안 해", "됐어"):
-        out = node(_transformers_done_state(reply))
-        assert out["messages"][0].content == "알겠어, 저장 안 할게. 다른 주제로 이어가려면 말해줘.", reply
-        assert out["awaiting_finalize"] is False
-        assert out["answered"] == [] and out["seedlings"] == []
-    assert saved == []
-
-    # 거절 뒤 상태로 새 주제를 말하면 이미 끝낸 주제 알림이 아니라 새 라운드(질문)가 열린다
-    after = {**_transformers_done_state("RoPE도 배웠어"), **{k: out[k] for k in ("answered", "seedlings", "umbrella")}}
-    opened = node(after)
-    assert opened["pending"] == ["RoPE"] and "saved_documents" not in opened
-
-
-def test_a_raw_name_left_in_an_old_checkpoint_is_announced_by_its_clean_name():
-    """"Rope에 대해 배웠어는 방금 했어"가 나왔던 상태 — 알림은 정리된 이름으로 말한다."""
-    node = _confirm_finalize_node_with(TopicList(topics=["Rope"], umbrella=""), None)
-    state = _transformers_done_state("오늘은 rope에 대해 배웠어")
-    state["seedlings"] = [{"topic": "Rope에 대해 배웠어", "user_wording": "회전으로 위치를 넣는다"}]
-
-    out = node(state)
-    assert out["messages"][0].content == "Rope는 방금 했어. 저장할까?"
+    assert "자료에 없음" in build_report(state)[1]
 
 
 def test_verdicts_store_the_clean_topic_name():
