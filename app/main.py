@@ -34,8 +34,17 @@ async def lifespan(app: FastAPI):
             await worker
 
 
+class NoCacheStaticFiles(StaticFiles):
+    """화면 파일은 매번 변경 여부를 확인(ETag)하게 한다 — 헤더가 없으면 브라우저가 옛 app.js를 휴리스틱으로 계속 쓴다."""
+
+    async def get_response(self, path, scope):
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
 app = FastAPI(title="Knowledge Gardener", lifespan=lifespan)
 app.include_router(converse.router)
 app.include_router(corpus.router)
 
-app.mount("/", StaticFiles(directory=str(STATIC_DIR), html=True), name="static")
+app.mount("/", NoCacheStaticFiles(directory=str(STATIC_DIR), html=True), name="static")

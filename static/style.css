@@ -2869,6 +2869,7 @@ select {
 .entrances {
   display: flex;
   flex-wrap: wrap;
+  justify-content: center;
   gap: 0.5rem;
   margin-top: 1rem;
 }
@@ -2897,8 +2898,7 @@ select {
   align-items: center;
   gap: 0.5rem 1rem;
   max-width: 56rem;
-  margin: 0 auto;
-  padding: 0 clamp(1.25rem, 4vw, 2.5rem) 0.5rem;
+  margin: 0 auto 0.6rem;
   font-family: var(--sans);
   font-size: var(--text-sm);
   color: var(--moss);

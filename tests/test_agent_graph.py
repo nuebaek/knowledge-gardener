@@ -403,3 +403,12 @@ def test_리포트가_없으면_마인드맵을_만들지_않는다(make_graph):
     res = converse(make_graph(**TOPICS), "마인드맵 보기", "none", mode="qa", action="mindmap")
 
     assert res.mindmap_plaintext is None and "리포트가 아직 없어요" in res.answer
+
+
+def test_화면_파일은_브라우저가_매번_변경_여부를_확인한다():
+    """Cache-Control이 없으면 브라우저가 옛 app.js·style.css를 계속 써서 새 버튼이 안 눌린다."""
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    for path in ("/", "/app.js", "/style.css"):
+        assert TestClient(app).get(path).headers["cache-control"] == "no-cache", path
