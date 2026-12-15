@@ -221,6 +221,9 @@ uv run fastapi dev app/main.py
 
 별도의 인덱싱 명령은 존재하지 않습니다.
 
+자료는 `scripts/preprocess.py` 말고 앱의 문서함에서 "+ 자료 넣기"로도 넣을 수 있습니다(파일 하나 또는 글 주소 하나).
+원본은 `data/raw/uploads/`, 변환본은 `data/processed/uploads/`에 남고(git에는 올라가지 않음), 색인은 백그라운드에서 갱신됩니다.
+
 애플리케이션 시작 시
 
 - `sync_from_disk()`

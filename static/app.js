@@ -647,6 +647,36 @@ function ensureDocumentsLoaded() {
   return documentsPromise;
 }
 
+// 자료를 넣거나 지운 뒤 · 색인이 끝나길 기다리는 동안 목록을 다시 불러온다
+let indexPollTimer = null;
+async function refreshDocuments() {
+  clearTimeout(indexPollTimer);
+  try {
+    const res = await fetch("/documents");
+    if (!res.ok) return;
+    allDocuments = await res.json();
+    documentsPromise = Promise.resolve(allDocuments);
+    renderFolderTabs();
+    applyFilters();
+    if (currentDocId) markActiveDocCard(currentDocId);
+    if (allDocuments.length > 0) {
+      corpusTag.textContent = `${allDocuments.length}개 문서`;
+      corpusTag.hidden = false;
+    }
+    // 색인 중인 자료가 있으면 끝날 때까지 2초마다 다시 본다
+    if (allDocuments.some((d) => d.indexed === false)) indexPollTimer = setTimeout(refreshDocuments, 2000);
+  } catch {
+    /* 다음 갱신 때 다시 시도 */
+  }
+}
+
+function sourceLabel(doc) {
+  if (doc.origin_url) {
+    try { return new URL(doc.origin_url).hostname; } catch { return doc.origin_url; }
+  }
+  return doc.original_name || "";
+}
+
 function renderFolderTabs() {
   const types = [...new Set(allDocuments.map((d) => d.doc_type))];
   docFolderTabs.innerHTML = "";
@@ -743,6 +773,19 @@ function renderDocList(docs) {
       chip.textContent = label;
       metaChipsEl.appendChild(chip);
     });
+    const label = sourceLabel(doc);
+    if (label) {
+      const chip = document.createElement("span");
+      chip.className = "note-meta-chip";
+      chip.textContent = label;
+      metaChipsEl.appendChild(chip);
+    }
+    if (doc.indexed === false) {
+      const chip = document.createElement("span");
+      chip.className = "note-meta-chip source-indexing-chip";
+      chip.textContent = "색인 중";
+      metaChipsEl.appendChild(chip);
+    }
     const tagsEl = card.querySelector(".doc-card-tags");
     doc.tags.forEach((tag) => {
       const chip = document.createElement("span");
@@ -851,6 +894,7 @@ async function openDocument(docId, scrollQuery) {
             <dl class="reader-info-list">
               <div class="reader-info-row"><dt>유형</dt><dd id="reader-info-type"></dd></div>
               <div class="reader-info-row"><dt>작성일</dt><dd id="reader-info-date"></dd></div>
+              <div class="reader-info-row" id="reader-info-origin-row" hidden><dt>출처</dt><dd id="reader-info-origin"></dd></div>
             </dl>
             <div class="doc-reader-tags">
               <div class="tag-chip-list" id="reader-tag-list"></div>
@@ -860,6 +904,14 @@ async function openDocument(docId, scrollQuery) {
               </form>
             </div>
             <div class="note-meta" id="note-meta" hidden></div>
+            <div class="source-delete" id="source-delete" hidden>
+              <button type="button" class="source-delete-trigger" id="source-delete-trigger">자료 삭제</button>
+              <div class="source-delete-confirm" id="source-delete-confirm" hidden>
+                <p>원본과 변환본이 지워지고 검색에서도 빠져요.</p>
+                <button type="button" class="source-btn source-btn--danger" id="source-delete-yes">지우기</button>
+                <button type="button" class="source-btn" id="source-delete-no">취소</button>
+              </div>
+            </div>
           </div>
           <div class="reader-info-card reader-panel-card">
             <div class="reader-panel-tabs" role="tablist">
@@ -879,6 +931,7 @@ async function openDocument(docId, scrollQuery) {
       `${DOC_TYPE_LABELS[doc.doc_type] || doc.doc_type} · ${formatDocDate(doc.created_at)}`;
     docReaderBody.querySelector("#reader-info-type").textContent = DOC_TYPE_LABELS[doc.doc_type] || doc.doc_type;
     docReaderBody.querySelector("#reader-info-date").textContent = formatDocDate(doc.created_at);
+    wireSourceInfo(doc);
     const contentEl = docReaderBody.querySelector(".doc-reader-content");
     renderMarkdownInto(contentEl, doc.content);
     wireTocLinks(contentEl);
@@ -956,6 +1009,98 @@ async function openDocument(docId, scrollQuery) {
     docReaderBody.innerHTML = `<p class="doc-reader-status status-error">문서를 불러오지 못했습니다.</p>`;
   }
 }
+
+// 앱에서 넣은 자료의 출처 한 줄과 삭제 버튼
+function wireSourceInfo(doc) {
+  const origin = sourceLabel(doc);
+  if (origin) {
+    const dd = docReaderBody.querySelector("#reader-info-origin");
+    if (doc.origin_url) {
+      const a = document.createElement("a");
+      a.href = doc.origin_url;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      a.textContent = origin;
+      dd.appendChild(a);
+    } else {
+      dd.textContent = origin;
+    }
+    docReaderBody.querySelector("#reader-info-origin-row").hidden = false;
+  }
+  if (!doc.uploaded) return;
+  const box = docReaderBody.querySelector("#source-delete");
+  const trigger = box.querySelector("#source-delete-trigger");
+  const confirmEl = box.querySelector("#source-delete-confirm");
+  box.hidden = false;
+  trigger.addEventListener("click", () => { trigger.hidden = true; confirmEl.hidden = false; });
+  box.querySelector("#source-delete-no").addEventListener("click", () => { trigger.hidden = false; confirmEl.hidden = true; });
+  box.querySelector("#source-delete-yes").addEventListener("click", async () => {
+    const res = await fetch(`/documents/${encodeURIComponent(doc.id)}`, { method: "DELETE" });
+    if (!res.ok) return;
+    currentDocId = null;
+    docReaderBody.hidden = true;
+    docReaderEmpty.hidden = false;
+    refreshDocuments();
+  });
+}
+
+// ---- 자료 넣기 ----
+const sourceDialog = document.getElementById("source-dialog");
+const sourceForm = document.getElementById("source-form");
+const sourceFile = document.getElementById("source-file");
+const sourceUrl = document.getElementById("source-url");
+const sourceStatus = document.getElementById("source-status");
+const sourceSubmit = document.getElementById("source-submit");
+
+function setSourceStatus(text, kind) {
+  sourceStatus.textContent = text;
+  sourceStatus.dataset.kind = kind || "";
+}
+
+document.getElementById("source-open-btn").addEventListener("click", () => {
+  setSourceStatus("");
+  sourceDialog.showModal();
+});
+document.getElementById("source-close").addEventListener("click", () => sourceDialog.close());
+
+sourceForm.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const file = sourceFile.files[0];
+  const url = sourceUrl.value.trim();
+  if (!file && !url) {
+    setSourceStatus("파일을 고르거나 글 주소를 적어주세요.", "error");
+    return;
+  }
+  sourceSubmit.disabled = true;
+  setSourceStatus("변환 중…");
+  try {
+    let res;
+    if (file) {
+      const form = new FormData();
+      form.append("file", file);
+      res = await fetch("/documents/upload", { method: "POST", body: form });
+    } else {
+      res = await fetch("/documents/url", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url }),
+      });
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      setSourceStatus(typeof data.detail === "string" ? data.detail : "자료를 넣지 못했어요.", "error");
+      return;
+    }
+    sourceFile.value = "";
+    sourceUrl.value = "";
+    setSourceStatus(data.duplicate ? `이미 있는 자료예요: ${data.title}` : `넣었어요: ${data.title} · 색인 중`, "ok");
+    await refreshDocuments();
+  } catch {
+    setSourceStatus("서버에 닿지 못했어요.", "error");
+  } finally {
+    sourceSubmit.disabled = false;
+  }
+});
 
 async function goToDocument(docId, scrollQuery) {
   activatePanel("documents");

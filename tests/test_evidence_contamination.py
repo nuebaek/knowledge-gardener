@@ -109,6 +109,7 @@ def _seed_pre_005_note(base) -> None:
 # 005 뒤에 생긴 마이그레이션이 attempts에 더한 열. 버전을 되돌릴 때 같이 되돌려야 한다.
 POST_005_COLUMNS = ("ladder_step", "question_source", "excerpt_path", "meta_reply",
                     "question_reject_reason")
+POST_005_DOCUMENT_COLUMNS = ("origin_url", "original_name", "raw_path", "raw_sha256")
 
 
 def _upgrade_to_005() -> None:
@@ -120,6 +121,8 @@ def _upgrade_to_005() -> None:
     with catalog._connect() as conn:
         for column in POST_005_COLUMNS:
             conn.execute(f"ALTER TABLE attempts DROP COLUMN {column}")
+        for column in POST_005_DOCUMENT_COLUMNS:
+            conn.execute(f"ALTER TABLE documents DROP COLUMN {column}")
         conn.execute("PRAGMA user_version = 4")
 
 
