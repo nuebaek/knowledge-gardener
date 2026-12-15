@@ -91,9 +91,9 @@ def summarize(run_):
     if not run_ or not run_["obs"]:
         return None, None, None
     r = RubricResult(**run_["obs"])
-    # followups를 크게 줘 꼬리질문 분기를 막고, 이 발화 하나로 내린 최종 판정을 본다.
+    # 사다리 칸을 크게 줘 꼬리질문 분기를 막고, 이 발화 하나로 내린 최종 판정을 본다.
     # 기준선 비교는 규칙 1(합계 >= PASS_DEPTH) 고정 — 제품 기본값(규칙 2)과 섞이면 52건과 비교가 깨진다.
-    t = decide(r, followups=10**6, topic="", next_topic=None, rule_version=1)
+    t = decide(r, ladder_step=10**6, topic="", next_topic=None, rule_version=1)
     return t.verdict, t.passed, {d: getattr(r, d).score for d in DIMS}
 
 

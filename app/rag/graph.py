@@ -11,7 +11,9 @@ from app.core.catalog import DEFAULT_USER_ID
 from app.core.paths import CHECKPOINTS_DB
 from app.core.telemetry import instrument_node
 from app.rag.state import GraphState, StudySessionState
-from app.rag.chain import build_embeddings, build_llm, search_source_paths, build_reranker
+from app.rag.chain import (
+    build_embeddings, build_llm, search_excerpt, search_source_paths, build_reranker,
+)
 from app.rag.nodes import make_nodes, make_agent_node, make_study_node
 from app.rag.prompts import AGENT_SYSTEM_PROMPT, PROMPT, REWRITE_PROMPT
 
@@ -94,7 +96,8 @@ def build_rag_graph(user_id: int = DEFAULT_USER_ID):
     return graph.compile()
 
 
-def build_agent_graph(llm=None, tools=None, checkpointer=None, search_sources=None, judge_llm=None):
+def build_agent_graph(llm=None, tools=None, checkpointer=None, search_sources=None, judge_llm=None,
+                      search_excerpt_fn=None):
     from app.rag.tools import make_tools  # 순환 import 방지
 
     # 구조화 출력(판정·write_daily 주제 추출)은 추론을 끈다 — 같은 결과에 지연만 수십 배.
@@ -108,8 +111,13 @@ def build_agent_graph(llm=None, tools=None, checkpointer=None, search_sources=No
     search_sources = search_sources if search_sources is not None else functools.partial(
         search_source_paths, DEFAULT_USER_ID
     )
+    # 2칸의 힌트와 3칸의 발췌는 학습자가 올린 자료에서만 나온다.
+    find_excerpt = search_excerpt_fn if search_excerpt_fn is not None else functools.partial(
+        search_excerpt, DEFAULT_USER_ID
+    )
     agent_node = make_agent_node(llm, tools, AGENT_SYSTEM_PROMPT)
-    study_node, finalize_node, confirm_finalize_node, confirm_topics_node = make_study_node(judge_llm, llm, search_sources)
+    study_node, finalize_node, confirm_finalize_node, confirm_topics_node = make_study_node(
+        judge_llm, fast_llm, search_sources, find_excerpt)
 
     graph = StateGraph(StudySessionState)
     graph.add_node("agent", instrument_node("agent", agent_node))

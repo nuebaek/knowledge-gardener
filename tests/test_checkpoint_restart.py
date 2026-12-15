@@ -47,7 +47,7 @@ def test_재시작_후_같은_스레드를_이어간다(restartable):
                    tool_plan={"오늘": ("write_daily", {})})
 
     _, graph = boot(**session)
-    converse(graph, "오늘 도커 공부했어", "t-restart")
+    converse(graph, "오늘 도커 공부했어. 레이어 캐시, bind-mount, 네트워크", "t-restart")
     first = converse(graph, "이 주제로 시작", "t-restart")
     assert first.answer == recall_question("레이어 캐시")[0]
 
@@ -56,7 +56,7 @@ def test_재시작_후_같은_스레드를_이어간다(restartable):
 
     # 재시작 전 대화가 그대로 읽힌다
     history = get_thread_history(rebooted, "t-restart")
-    assert [m.content for m in history.messages][:1] == ["오늘 도커 공부했어"]
+    assert [m.content for m in history.messages][:1] == ["오늘 도커 공부했어. 레이어 캐시, bind-mount, 네트워크"]
     assert history.messages[-1].content == first.answer
 
     # 그리고 끊긴 자리에서 이어진다 — 첫 주제 답을 받고 두 번째 주제로 넘어간다

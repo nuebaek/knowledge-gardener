@@ -62,7 +62,10 @@ class RubricObservation(RubricResult):
 class TurnResult(BaseModel):
     """study_node가 소비하는 결정. verdict는 태도(확신)만 — 통과 여부는 passed."""
     verdict: Literal["explained", "partial", "skip"]
-    stay_on_topic: bool = False
+    # 사다리 다음 칸. None = 이 주제는 끝(다음 주제로). 미달이면 반드시 지금보다 큰 값이다.
+    next_step: int | None = None
+    next_dim: str | None = None   # 그 칸에서 겨눌 차원
+    assisted: bool = False        # 자료 발췌를 보고 설명해서 통과 — 맨 통과와 구분한다
     next_question: str | None = None
     # next_question이 요구하는 차원 — 다음 턴의 판정이 이 값을 쓴다. 질문을 만든 템플릿이
     # 들고 있던 것을 그대로 넘긴다("기본값으로 판정"이 아니라 "물어본 대로 판정").
@@ -72,8 +75,19 @@ class TurnResult(BaseModel):
     rule_version: Literal[1, 2] = 2  # 1 = 합계 >= 4 (기존 평가 자료), 2 = 요구 차원 모두 2점
 
     @property
+    def stay_on_topic(self) -> bool:
+        """이 주제를 더 파는가 = 사다리에 다음 칸이 남았는가."""
+        return self.next_step is not None
+
+    @property
     def outcome(self) -> str:
-        """기록 결과: 확신 있게 설명했어도 깊이 미달이면 🌱(partial)로 남긴다."""
+        """기록 결과: 확신 있게 설명했어도 깊이 미달이면 🌱(partial).
+
+        `assisted`는 "자료를 보고 설명해서 통과" — 맨 통과가 아니다. answered에 남기면서
+        🌱도 같이 심어, 자료 없이도 나오는지 복습에서 다시 묻는다.
+        """
+        if self.assisted:
+            return "assisted"
         return "partial" if self.verdict == "explained" and not self.passed else self.verdict
 
 

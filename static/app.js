@@ -23,16 +23,10 @@ function randomId() {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
-function getThreadId() {
-  let id = localStorage.getItem(THREAD_KEY);
-  if (!id) {
-    id = randomId();
-    localStorage.setItem(THREAD_KEY, id);
-  }
-  return id;
-}
-
-let threadId = getThreadId();
+// 화면은 늘 빈 채팅으로 열린다(대화를 다시 그리지 않는다). 그러니 서버 쪽 세션도 새로 시작한다 —
+// 예전 thread_id를 이으면 화면에 없는 옛 질문에 답하게 된다.
+let threadId = randomId();
+localStorage.setItem(THREAD_KEY, threadId);
 
 function escapeHtml(str) {
   return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");

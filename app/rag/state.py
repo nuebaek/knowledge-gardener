@@ -26,7 +26,13 @@ class StudySessionState(MessagesState):
     umbrella: str
     current_explanation: str
     required_dims: list[str]  # 지금 받은 질문이 요구한 차원 (질문 템플릿이 넣는다)
-    followups: int
+    ladder_step: int          # 지금 답하고 있는 질문이 사다리 몇 칸인가 (0=주제 여는 질문)
+    asked_dim: str | None     # 그 질문이 겨눈 차원 — 다음 칸은 다른 차원으로 돌릴 수 있다
+    asked_questions: list[str]  # 이 주제에서 이미 한 질문들. 비슷한 문장을 다시 내보내지 않는다
+    round_start: int          # 직전 세션이 끝난 뒤 첫 메시지 자리 — 새 주제 추출은 거기서부터만 본다
+    topic_start: int          # 지금 주제를 연 질문이 messages의 몇 번째인가 — 판정 대화는 거기서부터
+    shown_excerpt: bool       # 이 주제에서 자료 발췌를 보여준 적이 있나 — "도움 받아 통과"의 기준
+    empty_nudges: int         # "ㅇㅇ"처럼 내용 없는 답에 다시 청한 횟수
     awaiting_finalize: bool
     awaiting_topic_confirm: bool
     selected_topics: list[str] | None
