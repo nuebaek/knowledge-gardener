@@ -878,6 +878,23 @@ select {
   animation: railPulse 1.3s ease-in-out infinite;
 }
 
+.kind-mindmap .rail-dot {
+  background: var(--moss);
+}
+
+.kind-mindmap .turn-label {
+  color: var(--moss);
+}
+
+.mindmap-mount {
+  height: 28rem;
+  background: var(--bg-raised);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow-raised);
+  overflow: hidden;
+}
+
 @keyframes railPulse {
   0%, 80%, 100% {
     opacity: 0.3;

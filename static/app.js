@@ -1244,7 +1244,8 @@ function addAgentTurn(data, sentText = "") {
       tab.querySelector(".filed-name").textContent = doc.file_name;
       content.appendChild(tab);
     });
-    const next = (data.noted || []).map((c) => [`${c} 물어보기`, () => askNoted(c)]);
+    const next = [["마인드맵 보기", () => showMindmap(content)]];
+    next.push(...(data.noted || []).map((c) => [`${c} 물어보기`, () => askNoted(c)]));
     next.push(["다른 주제 이어서", () => setMode("recall")]);
     addButtons(content, next);
   } else if (hasAnswer) {
@@ -1371,6 +1372,30 @@ function explainThis() {
   mode = "recall";
   addUserTurn("이거 내 말로 설명해볼게");
   requestReply("이거 내 말로 설명해볼게", null, { action: "explain_this", topic: lastQuestion });
+}
+
+// 리포트 뒤 마인드맵 — 서버가 그 리포트로 기존 마인드맵 함수를 부른다
+async function showMindmap(content) {
+  if (isPending) return;
+  isPending = true;
+  try {
+    const res = await fetch("/converse", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: "마인드맵 보기", thread_id: threadId, mode, action: "mindmap" }),
+    });
+    if (!res.ok) throw new Error(res.status);
+    const data = await res.json();
+    const mount = document.createElement("div");
+    mount.className = "mindmap-mount";
+    content.appendChild(mount);
+    await window.renderMindmapInto(mount, data.mindmap_plaintext);
+    scrollToBottom();
+  } catch (err) {
+    announcer.textContent = "마인드맵을 만들지 못했어요.";
+  } finally {
+    isPending = false;
+  }
 }
 
 function askNoted(concept) {

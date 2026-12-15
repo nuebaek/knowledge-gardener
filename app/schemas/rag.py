@@ -97,7 +97,7 @@ class ConverseRequest(BaseModel):
     message: str
     thread_id: str
     mode: Literal["qa", "recall"] = "qa"
-    action: Literal["hint", "skip", "next", "end", "answer", "explain_this"] | None = None
+    action: Literal["hint", "skip", "next", "end", "answer", "explain_this", "mindmap"] | None = None
     topic: str | None = None   # explain_this: 설명해볼 주제(방금 한 질문)
     selected_topics: list[str] | None = None
 
@@ -124,6 +124,7 @@ class ConverseResponse(BaseModel):
     session: SessionInfo | None = None   # 진행 중인 인출 세션(없으면 None)
     held: bool = False                   # 방금 말을 질문으로 보고 채점하지 않았다 — "답으로 채점하기" 버튼용
     noted: list[str] = []                # 세션이 끝났을 때, 그 세션 중에 메모한 개념
+    mindmap_plaintext: str | None = None  # action=mindmap의 답 — 리포트 뒤 마인드맵 버튼
 
 
 class ThreadMessage(BaseModel):

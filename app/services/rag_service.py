@@ -4,6 +4,7 @@ import time
 from fastapi import HTTPException
 
 from app.core import telemetry
+from app.visualizer.visualizer import generate_mindmap_plaintext
 from app.schemas.rag import ConverseResponse, SavedDocument, SessionInfo, ThreadHistoryResponse, ThreadMessage
 
 logger = logging.getLogger(__name__)
@@ -42,6 +43,14 @@ def converse(agent_graph, message: str, thread_id: str, selected_topics: list[st
     config = {"configurable": {"thread_id": thread_id, "turn_id": turn_id or telemetry.new_turn_id(),
                                "mode": mode, "action": action, "topic": topic}}
     before = agent_graph.get_state(config).values
+
+    if action == "mindmap":
+        # 리포트 뒤 버튼 — 그래프를 돌리지 않고 이 스레드의 마지막 리포트를 기존 마인드맵 함수에 넘긴다.
+        report = next((m for m in reversed(before.get("messages", []))
+                       if m.additional_kwargs.get("kind") == "report"), None)
+        if report is None:
+            return ConverseResponse(answer="마인드맵으로 만들 리포트가 아직 없어요.")
+        return ConverseResponse(answer="", mindmap_plaintext=generate_mindmap_plaintext([_content_text(report.content)]))
 
     if action in ("hint", "skip", "next", "end", "answer") and not _active_session(before):
         # 눌린 버튼이 낡았다(새로고침·끝난 세션). 그래프를 돌리지 않는다.

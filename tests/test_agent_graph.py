@@ -362,3 +362,44 @@ def test_주제를_못_떼면_세션을_열지_않고_직접_말해달라고_한
                    action="explain_this", topic="트랜스포머에서 위치 정보를 넣는 여러 방식은 어떻게 다른지 알려줘")
 
     assert res.session is None and "직접 말해줄래요" in res.answer
+
+
+# ---------------- 질의응답 후속 질문 ----------------
+
+def test_짧은_후속_질문은_직전_질문을_붙여_검색한다(isolated_writer):
+    asked = []
+
+    class _Spy(_FakeQAGraph):
+        def invoke(self, payload):
+            asked.append(payload["question"])
+            return super().invoke(payload)
+
+    fake = FakeLLM()
+    graph = build_agent_graph(llm=fake, qa_graph=_Spy(), judge_llm=fake)
+
+    converse(graph, "합성곱이 뭐야", "f", mode="qa")
+    converse(graph, "그건 왜?", "f", mode="qa")
+    converse(graph, "이번에는 전혀 다른 긴 질문을 해 볼게요 어텐션이 뭔가요", "f", mode="qa")
+
+    assert asked == ["합성곱이 뭐야", "합성곱이 뭐야 그건 왜?", "이번에는 전혀 다른 긴 질문을 해 볼게요 어텐션이 뭔가요"]
+
+
+# ---------------- 리포트 뒤 마인드맵 ----------------
+
+def test_리포트_뒤_마인드맵_버튼은_그_리포트로_마인드맵을_만든다(make_graph, monkeypatch):
+    from app.services import rag_service
+    seen = []
+    monkeypatch.setattr(rag_service, "generate_mindmap_plaintext",
+                        lambda docs: seen.append(docs) or "- 레이어 캐시")
+    graph = make_graph(**TOPICS)
+    report = _finish_session(graph, "m")
+
+    res = converse(graph, "마인드맵 보기", "m", mode="recall", action="mindmap")
+
+    assert res.mindmap_plaintext == "- 레이어 캐시" and seen == [[report.answer]]
+
+
+def test_리포트가_없으면_마인드맵을_만들지_않는다(make_graph):
+    res = converse(make_graph(**TOPICS), "마인드맵 보기", "none", mode="qa", action="mindmap")
+
+    assert res.mindmap_plaintext is None and "리포트가 아직 없어요" in res.answer

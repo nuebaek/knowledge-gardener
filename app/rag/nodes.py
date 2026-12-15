@@ -33,10 +33,26 @@ def _last_question(messages) -> str:
     return ""
 
 
+FOLLOWUP_MAX_LEN = 15
+FOLLOWUP_LEADS = ("그거", "그건", "그게", "이거", "이건", "저거", "왜", "어떻게")
+
+
+def _with_previous_question(messages) -> str:
+    """"그건 왜?"처럼 앞 질문에 기대는 짧은 질문이면 검색어 앞에 직전 질의응답 질문을 붙인다(LLM 없이)."""
+    question = messages[-1].content
+    if len(messages) < 3 or not (len(question.strip()) <= FOLLOWUP_MAX_LEN
+                                 or question.strip().startswith(FOLLOWUP_LEADS)):
+        return question
+    last_ai, previous = messages[-2], messages[-3]
+    if isinstance(last_ai, AIMessage) and last_ai.additional_kwargs.get("kind") == "answer":
+        return f"{previous.content} {question}"
+    return question
+
+
 def make_qa_node(qa_graph):
     """질의응답 입구 — 도구를 고르는 LLM 없이 질문을 곧장 자료 검색 그래프로 보낸다."""
     def qa_node(state: StudySessionState):
-        result = qa_graph.invoke({"question": state["messages"][-1].content})
+        result = qa_graph.invoke({"question": _with_previous_question(state["messages"])})
         sources = result.get("sources", [])
         cited = ", ".join(sources) or "없음"
         return {"sources": [sources], "messages": [AIMessage(
