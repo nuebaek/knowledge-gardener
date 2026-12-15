@@ -139,6 +139,7 @@ FOLLOWUP_WRITE_PROMPT = ChatPromptTemplate.from_messages([
      "- mechanism(원리): 왜 그렇게 돼?\n"
      "- application(적용): 이걸 쓰면 무슨 일이 생겨? 어디에 써?\n"
      "- connection(연결): 비슷한 다른 것과 뭐가 달라?\n\n"
+     "DIM 말고 다른 차원은 묻지 않는다. 학습자가 이미 말한 쪽을 다시 묻지 않는다.\n\n"
      "질문 문장만 출력한다. 따옴표·접두사·설명 없이."),
     ("human",
      "TOPIC: {topic}\n"

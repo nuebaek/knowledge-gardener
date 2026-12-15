@@ -103,7 +103,7 @@ def test_the_source_is_the_documents_real_path(monkeypatch):
     monkeypatch.setattr(index, "open_active", lambda user_id, embeddings: _Revision(hits))
     monkeypatch.setattr(chain, "build_embeddings", lambda *a, **k: None)
 
-    sentence, source = chain.search_excerpt(1, "Transformers", "definition")
+    sentence, source = chain.search_excerpt(1, "Transformers")
 
     assert source == path
     assert sentence.startswith("In 'Attention Is All You Need'") and "](" not in sentence
@@ -159,7 +159,7 @@ def test_html_tags_are_stripped_like_markdown():
 
 def test_a_sentence_with_a_formula_is_never_quoted():
     """수식이 섞인 문장("…\\(Q = X W_q\\)…")은 읽을 수 없어서 인용하지 않고, 수식 없는 다음 문장을 쓴다."""
-    sentence, _ = ex.pick_excerpt([(REAL_SELF_ATTENTION, "")], "self-attention", "mechanism")
+    sentence, _ = ex.pick_excerpt([(REAL_SELF_ATTENTION, "")], "self-attention")
     assert sentence == "With this expression of query vectors as a linear function of the inputs, the attention layer is self-contained."
     assert "\\" not in sentence
 
@@ -199,7 +199,7 @@ REAL_FIGCAPTION = (
 def test_a_caption_that_is_only_a_title_with_a_period_is_not_a_sentence():
     """data/processed/attention.md의 실제 그림 캡션이 3단계 발췌로 나왔다(2026-12-11)."""
     assert "Permutation Invariance of Self-Attention Layers." not in ex.sentences(REAL_FIGCAPTION)
-    sentence, _ = ex.pick_excerpt([(REAL_FIGCAPTION, "")], "Permutation Invariance", "definition")
+    sentence, _ = ex.pick_excerpt([(REAL_FIGCAPTION, "")], "Permutation Invariance")
     assert "figcaption" not in sentence and not sentence.startswith("Permutation Invariance of")
     assert sentence.startswith("It is worth noting")
 

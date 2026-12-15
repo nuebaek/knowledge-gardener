@@ -130,12 +130,26 @@ def make_nodes(vectorstore, prompt, rewrite_prompt, llm, bm25=None, bm25_docs=No
     return retrieve_node, generate_node, grade_docs_node, rewrite_query_node
 
 
+def _merge_best(best, observation) -> dict[str, int]:
+    """이 주제에서 차원별로 지금까지 받은 가장 높은 점수. 딴 얘기 점수는 이 주제의 것이 아니다."""
+    merged = dict(best or {})
+    if getattr(observation, "on_topic", True):
+        for d, sc in observation.scores().items():
+            merged[d] = max(merged.get(d, 0), sc)
+    return merged
+
+
+def _still_weak(dims, best) -> list[str]:
+    """요구 차원 중 아직 2점에 닿은 적 없는 것. 멘트·기록·리포트가 모두 이 기준을 쓴다."""
+    return [d for d in rubric.required_dims(dims) if (best or {}).get(d, 0) < rubric.PASS_SCORE]
+
+
 def make_study_node(judge_llm, gen_llm, search_excerpt=None):
     topic_extractor = apply_fallback(gen_llm, lambda m: m.with_structured_output(TopicList))
     write_followup = make_followup_writer(gen_llm)
     find_excerpt = search_excerpt if search_excerpt is not None else (lambda topic, dim=None: ("", ""))
 
-    def _ask(topic, step, dim, *, quote, learner_words, asked, on_reject=None):
+    def _ask(topic, step, dim, *, quote, learner_words, asked, on_reject=None, weak=()):
         """사다리 한 칸의 질문. (문장, 누가 썼나, 발췌 출처, 발췌를 보여줬나).
 
         문장이 None이면 "3칸인데 자료에 해당 대목이 없다" — 지어내지 않고 넘어간다.
@@ -152,7 +166,7 @@ def make_study_node(judge_llm, gen_llm, search_excerpt=None):
         text, written_by = followup.build_question(
             step, dim, quote=quote, excerpt=excerpt, source=source, topic=topic,
             learner_words=learner_words, asked=asked, write=write_followup,
-            on_reject=on_reject,
+            on_reject=on_reject, weak=weak,
         )
         return text, written_by, source, bool(excerpt)
 
@@ -167,6 +181,7 @@ def make_study_node(judge_llm, gen_llm, search_excerpt=None):
             "seedlings": new_state["seedlings"], "current_explanation": "",
             "required_dims": list(next_dims), "ladder_step": 0, "asked_dim": None,
             "asked_questions": [], "empty_nudges": 0, "shown_excerpt": False,
+            "best_scores": {},
             "topic_start": len(state["messages"]),   # 다음 주제를 여는 질문이 들어갈 자리
         }
         if not is_complete(new_state):
@@ -180,12 +195,16 @@ def make_study_node(judge_llm, gen_llm, search_excerpt=None):
         excerpts = {}
         for item in merged["seedlings"]:
             try:
-                excerpts[item["topic"]] = find_excerpt(item["topic"])
+                # 빠진 차원에 맞는 문장만 보여준다 — 정의가 빠졌는데 다른 문장을 대신 내밀지 않는다
+                for d in (item.get("weak") or [None]):
+                    excerpts[item["topic"]] = find_excerpt(item["topic"], d)
+                    if excerpts[item["topic"]][0]:
+                        break
             except Exception:
                 logger.exception("리포트 자료 발췌 실패: %s", item["topic"])
         title, body, learned = build_report(merged, excerpts)
         out.update({"pending": [], "current_explanation": "", "required_dims": [], "ladder_step": 0,
-                    "asked_dim": None, "asked_questions": [], "empty_nudges": 0, "shown_excerpt": False})
+                    "best_scores": {}, "asked_dim": None, "asked_questions": [], "empty_nudges": 0, "shown_excerpt": False})
         out["messages"] = [AIMessage("\n\n".join(filter(None, (lead, body))),
                                      additional_kwargs={"kind": "report"})]
         if not (merged["answered"] or merged["seedlings"]):
@@ -204,12 +223,14 @@ def make_study_node(judge_llm, gen_llm, search_excerpt=None):
     def _descend(state, topic, next_topic, rung, *, learner_words, lead_msg=""):
         """사다리를 rung 칸으로 내려 그 칸의 질문을 한다. 자료가 없으면 🌱로 넘긴다."""
         asked_dims = state.get("required_dims") or []
-        dim = followup.pick_dim(asked_dims, state.get("asked_dim"))
+        weak = _still_weak(asked_dims, state.get("best_scores")) or list(asked_dims)
+        dim = followup.pick_dim(weak, state.get("asked_dim"))
         asked = list(state.get("asked_questions") or [])
-        text, _, _, shown = _ask(topic, rung, dim, quote="", learner_words=learner_words, asked=asked)
+        text, _, _, shown = _ask(topic, rung, dim, quote="", learner_words=learner_words, asked=asked,
+                                 weak=weak)
         if text is None:
-            return _move_on(state, topic, next_topic, learner_words, outcome="partial", weak=asked_dims,
-                            lead=f"{followup.feedback_line('', asked_dims)} {followup.NO_MATERIAL_MESSAGE}")
+            return _move_on(state, topic, next_topic, learner_words, outcome="partial", weak=weak,
+                            lead=f"{followup.feedback_line('', weak)} {followup.no_material_message(dim)}")
         return {"ladder_step": rung, "asked_dim": dim, "empty_nudges": 0, "asked_questions": asked + [text],
                 "messages": [AIMessage(text)],
                 "shown_excerpt": bool(state.get("shown_excerpt")) or shown}
@@ -225,6 +246,8 @@ def make_study_node(judge_llm, gen_llm, search_excerpt=None):
     def _give_up(state, topic, next_topic, message):
         """모르겠어 — 이 주제를 지금 포기. 자료가 있으면 보여주고, skip으로 기록해 🌱로 남긴다."""
         asked_dims = state.get("required_dims") or []
+        # 이 주제에서 이미 2점을 받은 차원은 빠진 것이 아니다 — 멘트·기록·리포트가 같은 기준을 쓴다.
+        weak = _still_weak(asked_dims, state.get("best_scores"))
         wording = state.get("current_explanation") or message
         ids = telemetry.current()
         attempt_id = attempts.start(
@@ -239,24 +262,30 @@ def make_study_node(judge_llm, gen_llm, search_excerpt=None):
             skipped=True, hedged=False, definition=blank, mechanism=blank, application=blank,
             connection=blank), asked_dims)
         attempts.finish(attempt_id, observation=observation, result=TurnResult(
-            verdict="skip", passed=False, weak=list(asked_dims), rule_version=rubric.DEFAULT_RULE_VERSION),
+            verdict="skip", passed=False, weak=weak, rule_version=rubric.DEFAULT_RULE_VERSION),
             question_source="none")
+        # 빠진 차원 순서대로, 그 차원에 맞는 문장이 나오는 첫 차원의 것을 보여준다.
         excerpt, source = "", ""
-        try:
-            excerpt, source = find_excerpt(topic)
-        except Exception:
-            logger.exception("모르겠어 자료 발췌 실패: %s", topic)
-        excerpt = excerpt_text.usable(excerpt)
+        for d in (weak or [followup.pick_dim(asked_dims)]):
+            try:
+                excerpt, source = find_excerpt(topic, d)
+            except Exception:
+                logger.exception("모르겠어 자료 발췌 실패: %s", topic)
+                excerpt, source = "", ""
+            excerpt = excerpt_text.usable(excerpt)
+            if excerpt:
+                break
         shown = (f'자료에는 이렇게 있어. "{excerpt}"' + (f" ({source})" if source else "")
-                 if excerpt else "자료에 없음.")
-        return _move_on(state, topic, next_topic, wording, outcome="skip", weak=asked_dims,
-                        lead=f"{followup.feedback_line('', asked_dims)} {shown}")
+                 if excerpt else followup.no_sentence((weak or [followup.pick_dim(asked_dims)])[0]))
+        return _move_on(state, topic, next_topic, wording, outcome="skip", weak=weak,
+                        lead=f"{followup.feedback_line('', weak)} {shown}")
 
     def _next_topic(state, topic, next_topic):
         """다음 주제 — 기록도 🌱도 없이 건너뛴다. 리포트에는 '다루지 못한 주제'로만 남는다."""
         pending = [t for t in state["pending"] if t != topic]
         out = {"pending": pending, "skipped_topics": list(state.get("skipped_topics") or []) + [topic],
                "current_explanation": "", "ladder_step": 0, "asked_dim": None, "asked_questions": [],
+               "best_scores": {},
                "empty_nudges": 0, "shown_excerpt": False, "topic_start": len(state["messages"])}
         if not pending:
             return _finish(state, out)
@@ -389,7 +418,7 @@ def make_study_node(judge_llm, gen_llm, search_excerpt=None):
                          dedup_key=f"rejudge:{attempt_id}", priority=jobs.PRIORITY_INTERACTIVE)
             pending_left = [t for t in state["pending"] if t != current_topic]
             out = {"pending": pending_left, "current_explanation": "", "ladder_step": 0,
-                   "asked_dim": None, "asked_questions": [], "empty_nudges": 0,
+                   "best_scores": {}, "asked_dim": None, "asked_questions": [], "empty_nudges": 0,
                    "shown_excerpt": False, "topic_start": len(state["messages"])}
             if not pending_left:
                 return _finish(state, out, JUDGE_UNAVAILABLE_MESSAGE)
@@ -405,6 +434,11 @@ def make_study_node(judge_llm, gen_llm, search_excerpt=None):
                         # 자료를 보여준 적이 있어야 "도움 받아 통과"다. 칸 번호로 정하면
                         # 자료가 없어 보여주지 못한 통과까지 🌱이 되고 복습이 쌓인다.
                         assisted=shown_excerpt)
+        # 이 주제에서 차원별 최고점 — 이미 2점을 받은 차원은 다시 묻거나 "빠진 것"으로 말하지 않는다.
+        best = _merge_best(state.get("best_scores"), observation)
+        weak_now = [d for d in result.weak if best.get(d, 0) < rubric.PASS_SCORE]
+        if not result.passed:
+            result = result.model_copy(update={"weak": weak_now})
         quote = rubric.verified_quote(observation.evidence(), observation.scores(), full_explanation)
         logger.debug(
             "study turn topic=%r step=%d reaction=%r -> verdict=%s passed=%s next_step=%s weak=%s",
@@ -413,7 +447,8 @@ def make_study_node(judge_llm, gen_llm, search_excerpt=None):
         )
 
         if result.stay_on_topic:
-            dim = result.next_dim or followup.pick_dim(result.weak or asked_dims, last_dim)
+            weak_dims_now = result.weak or _still_weak(asked_dims, best) or list(asked_dims)
+            dim = followup.pick_dim(weak_dims_now, last_dim)
             reject_reasons: list[str] = []
             reask = result.next_question   # 딴 얘기를 했을 때의 되물음(템플릿)
             if reask and reask in asked:
@@ -430,7 +465,7 @@ def make_study_node(judge_llm, gen_llm, search_excerpt=None):
                 text, written_by, excerpt_path, shown = _ask(
                     current_topic, rung, dim, quote=quote or "",
                     learner_words=full_explanation, asked=asked,
-                    on_reject=reject_reasons.append)
+                    on_reject=reject_reasons.append, weak=weak_dims_now)
             if text is None:
                 # 3칸인데 자료에 해당 대목이 없다 — 지어내지 않고 없다고 말하고 🌱로 넘긴다.
                 attempts.finish(attempt_id, observation=observation, result=result,
@@ -439,7 +474,7 @@ def make_study_node(judge_llm, gen_llm, search_excerpt=None):
                 return _move_on(state, current_topic, next_topic, full_explanation,
                                 outcome="partial", weak=result.weak,
                                 lead=f"{followup.feedback_line(quote or '', result.weak)} "
-                                     f"{followup.NO_MATERIAL_MESSAGE}")
+                                     f"{followup.no_material_message(dim)}")
             if ack:
                 text = followup.acknowledge(quote or "") + text
             attempts.finish(attempt_id, observation=observation, result=result,
@@ -448,7 +483,7 @@ def make_study_node(judge_llm, gen_llm, search_excerpt=None):
                             reject_reason="; ".join(reject_reasons) or None)
             return {"current_explanation": full_explanation, "ladder_step": rung,
                     "asked_dim": dim, "asked_questions": asked + [text], "empty_nudges": 0,
-                    "required_dims": result.next_required_dims,
+                    "required_dims": result.next_required_dims, "best_scores": best,
                     "shown_excerpt": shown_excerpt or shown,
                     "messages": [AIMessage(text)]}
 
@@ -479,6 +514,7 @@ def make_study_node(judge_llm, gen_llm, search_excerpt=None):
         session = new_session(names, umbrella)
         out = {**session, "noted": [], "skipped_topics": [], "current_explanation": "",
                "ladder_step": 0, "asked_dim": None, "asked_questions": [], "empty_nudges": 0,
+               "best_scores": {},
                "shown_excerpt": False, "topic_start": len(state["messages"]), "selected_topics": None}
         if not explain_topic:
             out["awaiting_topic_confirm"] = True
@@ -510,6 +546,7 @@ def make_study_node(judge_llm, gen_llm, search_excerpt=None):
             "awaiting_topic_confirm": False,
             "selected_topics": None,
             "ladder_step": 0, "asked_dim": None, "asked_questions": [], "empty_nudges": 0,
+            "best_scores": {},
             "shown_excerpt": False, "topic_start": len(state["messages"]),
             "messages": [AIMessage(question)],
         }

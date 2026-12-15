@@ -251,7 +251,7 @@ def test_모르겠어_때_자료가_없으면_없다고_말한다(make_graph):
 
     res = converse(graph, "모르겠어", "s", mode="recall", action="skip")
 
-    assert "자료에 없음" in res.answer and res.recall == ["레이어 캐시"]
+    assert "문장은 없어" in res.answer and res.recall == ["레이어 캐시"]
 
 
 def test_다음_주제는_기록도_씨앗도_없이_건너뛴다(make_graph):

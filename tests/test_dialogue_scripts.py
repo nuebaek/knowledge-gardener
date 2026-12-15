@@ -68,9 +68,9 @@ class Dialogue:
         }
         self.said = [question]
 
-    def say(self, text: str) -> str:
+    def say(self, text: str, action: str | None = None) -> str:
         self.state["messages"] = self.state["messages"] + [HumanMessage(text)]
-        out = self.node(self.state)
+        out = self.node(self.state, {"configurable": {"action": action}} if action else None)
         self.state = {**self.state, **out,
                       "messages": self.state["messages"] + list(out.get("messages") or [])}
         answer = out["messages"][0].content if out.get("messages") else ""
@@ -178,7 +178,7 @@ def test_without_a_matching_excerpt_it_says_so_instead_of_making_one_up():
     a3 = d.say("그래도 모르겠어")
 
     assert not d.repeated
-    assert followup.NO_MATERIAL_MESSAGE in a3     # 지어낸 발췌 대신 없다고 말한다
+    assert "문장은 없어" in a3 and "지어내서 알려주진 않을게" in a3    # 지어낸 발췌 대신 없다고 말한다
     assert "ALiBi" in a3                          # 그리고 다음 주제로
     assert [s["topic"] for s in d.state["seedlings"]] == ["RoPE"]
     assert d.state["answered"] == []              # 도움 받아 통과도 아니다
@@ -247,7 +247,7 @@ def test_the_rope_dialogue_the_owner_had_without_any_material():
     assert "queen" not in said[1] and "…" not in said[1]
     # 포기에 "딴 얘기 같아"로 되묻지 않는다. 자료에 없으니 없다고 말하고 넘어간다
     assert "다른 얘기 같아" not in said[2]
-    assert followup.NO_MATERIAL_MESSAGE in said[2]
+    assert "문장은 없어" in said[2] and "지어내서 알려주진 않을게" in said[2]
     assert [s["topic"] for s in d.state["seedlings"]] == ["RoPE"]
     # 자료를 보여준 적이 없으니 다음 주제의 통과는 "도움 받아 통과"가 아니다
     assert "자료를 보고 정리했네" not in said[3]
