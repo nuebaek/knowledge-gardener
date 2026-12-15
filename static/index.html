@@ -143,6 +143,7 @@
           <p class="panel-sub">코퍼스에 색인된 원문을 그대로 확인합니다.</p>
         </div>
         <div class="panel-head-meta" id="doc-count-tag"></div>
+        <button type="button" class="source-open-btn" id="source-open-btn">+ 자료 넣기</button>
       </header>
 
       <div class="doc-layout">
@@ -196,6 +197,21 @@
       return mind;
     };
   </script>
+  <dialog class="source-dialog" id="source-dialog" aria-labelledby="source-dialog-title">
+    <form class="source-form" id="source-form">
+      <h2 class="source-title" id="source-dialog-title">자료 넣기</h2>
+      <p class="source-sub">내가 가진 자료만이 기준이에요. 파일 하나나 글 주소 하나를 넣어요.</p>
+      <label class="source-field"><span>파일 (PDF · md · docx · txt, 20MB까지)</span>
+        <input type="file" id="source-file" accept=".pdf,.md,.markdown,.docx,.txt" /></label>
+      <label class="source-field"><span>글 주소 (블로그 글 한 편)</span>
+        <input type="url" id="source-url" placeholder="https://" autocomplete="off" /></label>
+      <p class="source-status" id="source-status" role="status" aria-live="polite"></p>
+      <div class="source-actions">
+        <button type="button" class="source-btn" id="source-close">닫기</button>
+        <button type="submit" class="source-btn source-btn--primary" id="source-submit">넣기</button>
+      </div>
+    </form>
+  </dialog>
   <script src="/app.js"></script>
 </body>
 

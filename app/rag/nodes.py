@@ -45,11 +45,18 @@ def make_agent_node(llm, tools, system_prompt):
     return agent_node
 
 
-def make_nodes(vectorstore, prompt, rewrite_prompt, llm, bm25=None, bm25_docs=None, reranker=None):
+def make_nodes(vectorstore, prompt, rewrite_prompt, llm, bm25=None, bm25_docs=None, reranker=None,
+               get_revision=None):
+    """get_revision이 있으면 검색 때마다 그 시점의 활성 리비전을 읽는다. 자료를 넣어 새 리비전이
+    활성이 돼도 재시작 없이 새 색인을 보게 하려는 것이다. 없으면 넘겨받은 검색기를 그대로 쓴다."""
     llm = apply_fallback(llm)
 
     def retrieve_node(state: GraphState):
-        if vectorstore is None:
+        vs, bm, bm_docs = vectorstore, bm25, bm25_docs
+        if get_revision is not None:
+            revision = get_revision()
+            vs, bm, bm_docs = (revision.vectorstore, revision.bm25, revision.docs) if revision else (None, None, [])
+        if vs is None:
             # 활성 리비전이 없는 사용자 — 찾을 코퍼스가 없으니 근거 0건.
             # generate_node가 이 상태를 "자료에 없다"로 답한다.
             return {"document": [], "doc_scores": []}
@@ -60,13 +67,13 @@ def make_nodes(vectorstore, prompt, rewrite_prompt, llm, bm25=None, bm25_docs=No
         else:
             question = state["question"]
 
-        if reranker is not None and bm25 is not None:
-            dense_hits = vectorstore.similarity_search(question, k=RERANK_POOL_K)
-            bm25_hits = bm25_search(bm25, bm25_docs, question, RERANK_POOL_K)
+        if reranker is not None and bm is not None:
+            dense_hits = vs.similarity_search(question, k=RERANK_POOL_K)
+            bm25_hits = bm25_search(bm, bm_docs, question, RERANK_POOL_K)
             docs, scores = rerank_docs(reranker, question, dense_hits, bm25_hits, TOP_K)
             return {"document": docs, "doc_scores": scores}
 
-        results = vectorstore.similarity_search_with_relevance_scores(question, k=TOP_K)
+        results = vs.similarity_search_with_relevance_scores(question, k=TOP_K)
         return {
             "document": [doc for doc, _ in results],
             "doc_scores": [score for _, score in results],

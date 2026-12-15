@@ -76,6 +76,7 @@ def build_rag_graph(user_id: int = DEFAULT_USER_ID):
         bm25=revision.bm25 if revision else None,
         bm25_docs=revision.docs if revision else [],
         reranker=reranker,
+        get_revision=lambda: index.open_active(user_id, embeddings),
     )
 
     graph = StateGraph(GraphState)
