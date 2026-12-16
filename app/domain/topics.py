@@ -122,44 +122,23 @@ def grounded(candidates, learner_text: str) -> list[str]:
     return [t for t in candidates or () if in_text(t, learner_text)]
 
 
-def mentioned(topics, text: str) -> list[str]:
-    """text에서 언급된 이미 끝낸 주제들(순서는 topics 그대로)."""
-    return [t for t in topics if in_text(t, text)]
+# 세션 중 입력창의 말은 늘 답이다. 예외는 하나 — "RoPE 뭐야", "그거 설명해줘"처럼 요청 꼬리로
+# 끝나는 짧은 말. 이건 답이 아니라 질문이라 채점하지 않는다. 그냥 "?"로 끝나는 말은 질문으로 보지
+# 않는다("q랑 k 내적 아닌가?"는 불확실한 답이다).
+QUESTION_MAX_LEN = 25
+DEICTICS = frozenset("그거 이거 저거 그게 이게 저게 그건 이건 저건 그것 이것 다시 한번 좀 한 번".split())
 
 
-def same_topic(a: str, b: str) -> bool:
-    """같은 주제를 가리키나 — 철자(대소문자·띄어쓰기·하이픈·영문 복수형)만 다른 것까지."""
-    return in_text(a, b) or in_text(b, a)
-
-
-SAVE_NEGATIONS = ("말고", "하지 마", "하지마", "안 ", "안해", "싫", "나중", "취소")
-
-
-def asks_to_save(text: str) -> bool:
-    """마무리 질문("저장할까요?")에 저장해 달라고 답했나 — "응 저장해", "Transformers 노트로 저장해줘".
-
-    "저장하지 마", "저장 말고"처럼 거절하는 말이 같이 있으면 아니다.
-    """
-    text = text or ""
-    return "저장" in text and not any(n in text for n in SAVE_NEGATIONS)
-
-
-# 마무리 질문에 대한 거절. 짧은 말만 본다 — "아니 근데 RoPE도 배웠어"는 새 주제다.
-REFUSALS = ("아니", "아뇨", "안 해", "안해", "됐어", "됐다", "괜찮아", "싫어", "ㄴㄴ", "노", "no", "그만", "취소", "나중에")
-REFUSAL_MAX_LEN = 10
-
-
-def refuses_to_save(text: str) -> bool:
-    """마무리 질문("저장할까요?")에 거절했나 — "아니", "아니요", "안 해", "됐어", "저장하지 마".
-
-    asks_to_save와 짝이다. 저장 얘기가 들어 있으면 그쪽 판정(부정어)을 따르고,
-    아니면 짧은 거절 표현만 거절로 본다.
-    """
-    text = (text or "").strip().strip(".!~ ")
-    if "저장" in text:
-        return not asks_to_save(text)
-    # "아니 없어"는 마무리 질문의 뒷절("더 이야기하고 싶은 게 있으면")에 대한 답이다 — 저장해도 좋다는 뜻.
-    return len(text) <= REFUSAL_MAX_LEN and "없" not in text and text.lower().startswith(REFUSALS)
+def asked_about(text: str) -> str | None:
+    """질문이면 꼬리를 뗀 이름(지시어뿐이거나 없으면 ""), 질문이 아니면 None."""
+    raw = (text or "").strip()
+    if not raw or len(raw) > QUESTION_MAX_LEN:
+        return None
+    name = TAIL_REQUEST.sub("", raw).strip(" ?!.,\"'“”")
+    if name == raw.strip(" ?!.,\"'“”"):
+        return None   # 요청 꼬리가 없다 — 답이다
+    words = [w for w in name.split() if w not in DEICTICS and w.rstrip("은는이가을를도") not in DEICTICS]
+    return " ".join(words)
 
 
 def canonical(name: str) -> str:

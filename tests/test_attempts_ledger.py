@@ -71,7 +71,7 @@ def _state(topic="LoRA", answer="어댑터를 끼워서 일부만 학습해", pe
 
 def _node(judge):
     llm = _LLM(judge)
-    study_node, _, _, _ = make_study_node(llm, llm, search_sources=lambda topic: [])
+    study_node, *_ = make_study_node(llm, llm)
     return study_node
 
 
@@ -112,11 +112,11 @@ def test_judge가_전부_실패해도_답은_남고_재판정이_큐에_들어�
     assert tuple(job) == ("rejudge", "rejudge:1", jobs.PRIORITY_INTERACTIVE, "queued")
 
 
-def test_마지막_주제에서_judge가_실패하면_마무리_확인으로_간다(ledger):
+def test_마지막_주제에서_judge가_실패하면_리포트로_끝난다(ledger):
     out = _node(_Judge(fail=True))(_state())
 
     assert out["pending"] == []
-    assert out["awaiting_finalize"] is True
+    assert out["messages"][0].additional_kwargs["kind"] == "report"   # 확인을 묻지 않고 리포트로 끝난다
     assert JUDGE_UNAVAILABLE_MESSAGE in out["messages"][0].content
 
 
@@ -189,27 +189,19 @@ def test_없는_attempt를_가리키는_재판정은_조용히_끝난다(ledger)
 
 # ---------------- 그래프 경로: thread_id · turn_id가 실제로 실린다 ----------------
 
-def test_그래프를_타면_실제_thread_id와_turn_id가_기록된다(ledger, isolated_writer, monkeypatch):
+def test_그래프를_타면_실제_thread_id와_turn_id가_기록된다(ledger, isolated_writer):
     """계측 config로 내려온 턴 식별자가 원장에 그대로 들어가야, 체크포인트와 원장이
     같은 턴을 가리킨다 — 재시작 복구가 그 짝에 달려 있다."""
-    from langchain_core.messages import AIMessage
-
     from app.rag.graph import build_agent_graph
-    from app.rag.tools import make_tools
     from app.services.rag_service import converse
-    from app.writer import writer
     from tests.test_agent_graph import FakeLLM, _FakeQAGraph
 
-    monkeypatch.setattr(writer, "default_llm",
-                        lambda: type("E", (), {"invoke": lambda s, m: AIMessage("x")})())
-    fake = FakeLLM(topics=["레이어 캐시", "bind-mount"], verdicts=["explained"],
-                   tool_plan={"오늘": ("write_daily", {})})
-    graph = build_agent_graph(llm=fake, tools=make_tools(llm=fake, qa_graph=_FakeQAGraph()),
-                             judge_llm=fake, search_sources=lambda topic: [])
+    fake = FakeLLM(topics=["레이어 캐시", "bind-mount"], verdicts=["explained"])
+    graph = build_agent_graph(llm=fake, qa_graph=_FakeQAGraph(), judge_llm=fake)
 
-    converse(graph, "오늘 도커 공부했어. 레이어 캐시, bind-mount, 네트워크", "thread-abc")
-    converse(graph, "이 주제로 시작", "thread-abc")
-    converse(graph, "변경 없는 층을 재사용해서 빌드가 빨라져", "thread-abc")
+    for text in ("오늘 도커 공부했어. 레이어 캐시, bind-mount, 네트워크", "이 주제로 시작",
+                 "변경 없는 층을 재사용해서 빌드가 빨라져"):
+        converse(graph, text, "thread-abc", mode="recall")
 
     row = attempts.get(1)
     assert row["thread_id"] == "thread-abc"
