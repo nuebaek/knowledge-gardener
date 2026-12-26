@@ -129,7 +129,7 @@ flowchart TD
 
 Knowledge Gardener는 저장된 학습 기록을 기반으로 **출처 기반(RAG) 질의응답**을 제공합니다.
 
-`answer_question`은 Dense 검색(`dragonkue/multilingual-e5-small-ko`)과 BM25(`kiwipiepy`) 검색 후보를 함께 모아 cross-encoder(`BAAI/bge-reranker-base`)로 재점수합니다. 재점수된 top-1 문서가 임계값(`RELEVANCE_THRESHOLD`, 환경변수로 조정 가능)을 넘지 못하면 질문을 다시 작성해 최대 **2회까지 재검색**하고, 충분한 근거가 확보되었을 때만 답변을 생성합니다.
+`answer_question`은 Dense 검색(`dragonkue/multilingual-e5-small-ko`)과 BM25(`kiwipiepy`) 검색 후보를 함께 모아 cross-encoder(`BAAI/bge-reranker-base`)로 재점수합니다. 재점수된 top-1 문서가 임계값(`RELEVANCE_THRESHOLD`, 환경변수로 조정 가능)을 넘지 못하면 한국어 질문을 영어 질문으로 바꿔 **한 번 더 검색**하고, 충분한 근거가 확보되었을 때만 답변을 생성합니다.
 
 문서함에서 특정 문서를 펼쳤을 때는 전체 코퍼스가 아니라 **그 문서 하나만을 근거로** 답하는 별도의 질의응답(`POST /documents/{doc_id}/ask`)도 제공합니다. 이 경로는 검색이나 세션 상태 없이 문서 본문만 컨텍스트로 받는 stateless 함수(`answer_document_question`)로 동작합니다.
 

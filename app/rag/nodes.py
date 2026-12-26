@@ -7,9 +7,9 @@ from app.domain import followup, rubric, topics as topic_rules
 from app.domain.rubric import recall_question
 from app.rag.chain import (
     _extract_sources, apply_fallback, TOP_K, RELEVANCE_THRESHOLD, decide, observe_turn,
-    bm25_search, rerank_docs, RERANK_POOL_K, make_followup_writer,
+    bm25_search, rerank_docs, RERANK_POOL_K, has_hangul, make_followup_writer, to_english_question,
 )
-from app.rag.prompts import TOPIC_EXTRACT_PROMPT
+from app.rag.prompts import NO_CONTEXT_ANSWER, NO_CONTEXT_ANSWER_EN, TOPIC_EXTRACT_PROMPT
 from app.rag.state import GraphState, StudySessionState
 from app.rag.study_session import (
     apply_verdict, build_report, flatten_conversation, is_complete, new_session,
@@ -19,7 +19,8 @@ from app.writer.writer import write_session_report
 
 logger = logging.getLogger(__name__)
 
-NO_CONTEXT_ANSWER = "제공된 자료에 이 내용이 없습니다."  # PROMPT가 근거 없을 때 쓰라고 지시하는 문구와 동일
+# 번역에 실패해 영어 자료를 찾아보지 못한 답 — 자료에 없다고 단정하지 않는다.
+ENGLISH_UNCHECKED_ANSWER = "영어 자료까지는 확인하지 못했어요."
 NO_TOPIC_MESSAGE = "정리할 학습 주제를 찾지 못했어요. 뭘 공부했는지 조금 더 말해줄래요?"
 # judge가 전부 실패한 턴 — 답은 저장됐고 판정만 뒤로 밀렸다는 걸 사용자에게 그대로 말한다.
 JUDGE_UNAVAILABLE_MESSAGE = "답은 저장했어요. 판정이 지금 안 돼서 나중에 다시 할게요."
@@ -44,7 +45,8 @@ def _with_previous_question(messages) -> str:
                                  or question.strip().startswith(FOLLOWUP_LEADS)):
         return question
     last_ai, previous = messages[-2], messages[-3]
-    if isinstance(last_ai, AIMessage) and last_ai.additional_kwargs.get("kind") == "answer":
+    # answer는 근거를 찾은 답, plain은 자료에 없다는 답 — 둘 다 질의응답의 답이다
+    if isinstance(last_ai, AIMessage) and last_ai.additional_kwargs.get("kind") in ("answer", "plain"):
         return f"{previous.content} {question}"
     return question
 
@@ -54,14 +56,17 @@ def make_qa_node(qa_graph):
     def qa_node(state: StudySessionState):
         result = qa_graph.invoke({"question": _with_previous_question(state["messages"])})
         sources = result.get("sources", [])
-        cited = ", ".join(sources) or "없음"
-        return {"sources": [sources], "messages": [AIMessage(
-            f"{result['answer']}\n\n(출처: {cited})", additional_kwargs={"kind": "answer"})]}
+        if sources:
+            text, kind = f"{result['answer']}\n\n(출처: {', '.join(sources)})", "answer"
+        else:
+            # 자료에 없다는 답 — plain이면 화면이 출처도 "이거 내 말로 설명해보기" 버튼도 붙이지 않는다
+            text, kind = result["answer"], "plain"
+        return {"sources": [sources], "messages": [AIMessage(text, additional_kwargs={"kind": kind})]}
 
     return qa_node
 
 
-def make_nodes(vectorstore, prompt, rewrite_prompt, llm, bm25=None, bm25_docs=None, reranker=None,
+def make_nodes(vectorstore, prompt, llm, translate_llm, bm25=None, bm25_docs=None, reranker=None,
                get_revision=None):
     """get_revision이 있으면 검색 때마다 그 시점의 활성 리비전을 읽는다. 자료를 넣어 새 리비전이
     활성이 돼도 재시작 없이 새 색인을 보게 하려는 것이다. 없으면 넘겨받은 검색기를 그대로 쓴다."""
@@ -77,11 +82,7 @@ def make_nodes(vectorstore, prompt, rewrite_prompt, llm, bm25=None, bm25_docs=No
             # generate_node가 이 상태를 "자료에 없다"로 답한다.
             return {"document": [], "doc_scores": []}
 
-        rewritten_question = state.get("rewritten_question", "")
-        if rewritten_question:
-            question = rewritten_question
-        else:
-            question = state["question"]
+        question = state.get("english_question") or state["question"]
 
         if reranker is not None and bm is not None:
             dense_hits = vs.similarity_search(question, k=RERANK_POOL_K)
@@ -98,14 +99,21 @@ def make_nodes(vectorstore, prompt, rewrite_prompt, llm, bm25=None, bm25_docs=No
     def generate_node(state: GraphState):
         if not state["document"]:
             # 재검색까지 실패해 근거가 0개 — 빈 컨텍스트로 LLM을 부르면 비용·지연만 들고 환각 위험.
-            return {"answer": NO_CONTEXT_ANSWER, "sources": []}
+            if not has_hangul(state["question"]):
+                answer = NO_CONTEXT_ANSWER_EN
+            elif state.get("english_question"):
+                answer = NO_CONTEXT_ANSWER
+            else:
+                answer = ENGLISH_UNCHECKED_ANSWER
+            return {"answer": answer, "sources": []}
         context = "\n\n".join(d.page_content for d in state["document"])
         messages = prompt.invoke({"context": context, "question": state["question"]}).to_messages()
         response = llm.invoke(messages)
-        sources = _extract_sources(state["document"]) if state.get("is_relevant", True) else []
+        # 문단은 찾았지만 답이 될 내용은 없었다 — 근거로 쓰지 않은 문서를 출처로 보이지 않는다.
+        no_answer = response.content.strip() in (NO_CONTEXT_ANSWER, NO_CONTEXT_ANSWER_EN)
         return {
             "answer": response.content,
-            "sources": sources,
+            "sources": [] if no_answer else _extract_sources(state["document"]),
         }
 
     def grade_docs_node(state: GraphState):
@@ -121,20 +129,10 @@ def make_nodes(vectorstore, prompt, rewrite_prompt, llm, bm25=None, bm25_docs=No
             "doc_scores": [s for _, s in kept],
         }
 
-    def rewrite_query_node(state: GraphState):
-        current_query = state.get("rewritten_question") or state["question"]
-        messages = rewrite_prompt.invoke({
-            "question": state["question"],
-            "rewritten_question": state.get("rewritten_question", ""),
-        }).to_messages()
-        response = llm.invoke(messages)
-        logger.debug("rewrite_query attempt %d: %r -> %r", state.get('retry_count', 0) + 1, current_query, response.content)
-        return {
-            "rewritten_question": response.content,
-            "retry_count": state.get("retry_count", 0) + 1,
-        }
+    def translate_node(state: GraphState):
+        return {"english_question": to_english_question(translate_llm, state["question"])}
 
-    return retrieve_node, generate_node, grade_docs_node, rewrite_query_node
+    return retrieve_node, generate_node, grade_docs_node, translate_node
 
 
 def _merge_best(best, observation) -> dict[str, int]:

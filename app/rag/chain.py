@@ -24,7 +24,7 @@ from app.core.paths import CHROMA_DIR, PROJECT_ROOT
 from app.domain import excerpt as excerpt_text
 from app.domain import rubric
 from app.rag.prompts import (
-    DOC_QA_PROMPT, FOLLOWUP_WRITE_PROMPT, TURN_PROMPT, format_doc_chat_history,
+    DOC_QA_PROMPT, FOLLOWUP_WRITE_PROMPT, TRANSLATE_PROMPT, TURN_PROMPT, format_doc_chat_history,
 )
 from app.schemas.rag import RubricObservation, RubricResult, TurnResult
 
@@ -305,6 +305,9 @@ def call_with_deadline(fn, seconds: float):
     RunnableConfig에는 timeout 키가 없다(tags·metadata·callbacks·run_name·max_concurrency·
     recursion_limit·configurable·run_id뿐) — config로 넘기면 조용히 무시된다. 모델마다
     시간 제한을 넣는 방법이 다르고 테스트의 가짜 모델에는 아예 없으니, 호출 쪽에서 센다.
+
+    새 스레드는 contextvar를 물려받지 않는다. 지금 값을 복사해 넘겨야 `llm_calls`에
+    대화(thread_id)와 단계(node) 이름이 남는다.
     """
     box: dict = {}
 
@@ -314,7 +317,8 @@ def call_with_deadline(fn, seconds: float):
         except BaseException as exc:  # noqa: BLE001 — 그대로 호출부로 올린다
             box["error"] = exc
 
-    worker = threading.Thread(target=run, daemon=True, name="followup-writer")
+    context = contextvars.copy_context()
+    worker = threading.Thread(target=context.run, args=(run,), daemon=True, name="llm-deadline")
     worker.start()
     worker.join(seconds)
     if worker.is_alive():
@@ -351,6 +355,42 @@ def make_followup_writer(llm):
     return write
 
 
+TRANSLATE_TIMEOUT = 5.0  # 두 번의 시도를 합친 시간
+
+
+def has_hangul(text: str) -> bool:
+    return re.search("[가-힣]", text) is not None
+
+
+def is_english_question(text: str, source: str) -> bool:
+    """번역 결과를 검색어로 써도 되나. 모델이 질문에 답해 버리거나 설명을 붙인 출력을 거른다."""
+    return (text.endswith("?") and "\n" not in text and not has_hangul(text)
+            and len(text) <= max(120, 4 * len(source)))
+
+
+def to_english_question(llm, question: str) -> str | None:
+    """한국어 질문·부탁·낱말을 영어 질문 한 줄로 옮긴다. 못 옮기면 None — 예외를 올리지 않는다.
+
+    검사에서 떨어지면 한 번만 다시 시킨다. 사용자가 답을 기다리는 중이라 느린 예비 모델로는
+    넘어가지 않는다(fallback=[]). llm은 추론을 끈 모델을 넘긴다.
+    """
+    translator = apply_fallback(llm, fallback=[])
+    messages = TRANSLATE_PROMPT.invoke({"question": question}).to_messages()
+
+    def translate():
+        for _ in range(2):
+            english = translator.invoke(messages).content.strip()
+            if is_english_question(english, question):
+                return english
+        return None
+
+    try:
+        return call_with_deadline(translate, TRANSLATE_TIMEOUT)
+    except Exception as exc:
+        logger.warning("영어 질문으로 옮기지 못했다: %s", type(exc).__name__)
+        return None
+
+
 def _provider() -> str:
     return os.getenv("LLM_PROVIDER", "openrouter").lower()
 
@@ -370,7 +410,7 @@ def _exaone_llm():
 
 @lru_cache(maxsize=2)
 def build_llm(reasoning: bool = True):
-    """reasoning=False는 OpenRouter에서만 의미가 있다(판정·주제 추출용). 다른 제공처는 무시."""
+    """reasoning=False는 OpenRouter에서만 의미가 있다(판정·주제 추출·번역용). 다른 제공처는 무시."""
     provider = _provider()
     if provider == "ollama":
         from langchain_ollama import ChatOllama
@@ -389,7 +429,7 @@ def build_llm(reasoning: bool = True):
         max_retries=0,
         timeout=60,  # 무료 엔드포인트가 응답 없이 붙잡고 있으면 폴백으로 넘어가도록
         # 추론을 켜면 judge 1회 3천~2만 토큰·20~140초, 끄면 ~200토큰·1~2초(10건 정확도 동일).
-        # 답변 생성·질의 재작성·agent 도구 선택은 켬/끔 비교 전이라 기본값(켬) 유지.
+        # 답변 생성은 켬/끔 비교 전이라 기본값(켬) 유지.
         extra_body=None if reasoning else {"reasoning": {"enabled": False}},
     )
 
