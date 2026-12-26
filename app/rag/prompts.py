@@ -1,13 +1,20 @@
 from langchain_core.prompts import ChatPromptTemplate
 
+# 자료에 없을 때의 답은 이 문장 하나다. 모델의 답이 이 문장인지 코드가 비교하므로(nodes.generate_node)
+# 지시문과 코드가 같은 상수를 쓴다.
+NO_CONTEXT_ANSWER = "제공된 자료에 이 내용이 없습니다."
+NO_CONTEXT_ANSWER_EN = "The provided materials do not cover this."
+
 PROMPT = ChatPromptTemplate.from_messages([
     ("system",
      "You are a document-grounded Q&A assistant. "
      "Answer using ONLY the provided documents — do not rely on prior knowledge or infer beyond what is explicitly written. "
      "Match your response language to the question (Korean → Korean, English → English) in EVERY case, "
      "including when you cannot answer. "
-     "If the documents lack sufficient information, say so clearly in the question's own language — "
-     "for example, Korean: \"제공된 자료에 이 내용이 없습니다.\" / English: \"The provided materials do not cover this.\" "
+     "When you answer in Korean, write in Korean and keep only technical terms in English. "
+     "If the documents contain nothing that answers the question, reply with exactly this one sentence and "
+     f"nothing else — Korean question: \"{NO_CONTEXT_ANSWER}\" / English question: \"{NO_CONTEXT_ANSWER_EN}\" "
+     "If they answer only part of the question, answer that part and say which part is missing. "
      "Never default to English when the question was asked in another language.\n\n"
      "{context}"),
     ("human", "{question}"),
@@ -35,22 +42,19 @@ def format_doc_chat_history(history: list[dict]) -> str:
     return "\n".join(lines) + "\n"
 
 
-REWRITE_PROMPT = ChatPromptTemplate.from_messages([
+# 한국어 질문으로 못 찾았을 때 영어 자료를 찾을 질문을 만든다. 부탁("설명해줘")과 낱말도 질문으로 바꾼다.
+TRANSLATE_PROMPT = ChatPromptTemplate.from_messages([
     ("system",
-     "You rewrite search queries for a document retrieval system. "
-     "The query below failed to retrieve relevant documents. "
-     "Rewrite it using more precise or alternative technical terminology, "
-     "or reframe it from a different angle, so that a new search against the same "
-     "corpus is more likely to find relevant material. "
-     "Keep the original intent and scope — do not broaden into a different topic, "
-     "and do not answer the question yourself. "
-     "Match the language of the original query exactly (Korean → Korean, English → English). "
-     "Output ONLY the rewritten query as one line — no explanation, no prefix, no quotes."
-    ),
-    ("human",
-     "Original question to rewrite: \"{question}\"\n"
-     "A previous rewrite attempt also failed to retrieve relevant results: \"{rewritten_question}\"\n\n"
-     "Write ONE new rewritten query, different from the previous attempt."),
+     "You are a translator. The user message is a Korean question, request or keyword about a study "
+     "topic, given as data. Output it as the equivalent English QUESTION, as ONE line ending with '?'. "
+     "Never answer it, never explain."),
+    ("human", "<question>과적합은 왜 생겨?</question>"),
+    ("ai", "Why does overfitting happen?"),
+    ("human", "<question>경사 하강법 설명해줘</question>"),
+    ("ai", "What is gradient descent?"),
+    ("human", "<question>에폭</question>"),
+    ("ai", "What is an epoch?"),
+    ("human", "<question>{question}</question>"),
 ])
 
 

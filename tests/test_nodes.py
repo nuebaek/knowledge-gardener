@@ -39,7 +39,7 @@ def test_retrieve_node_falls_back_to_dense_only_without_reranker():
     store = _FakeVectorstore(docs, score=0.77)
     retrieve_node, _, _, _ = make_nodes(store, None, None, None)
 
-    result = retrieve_node({"question": "질문", "rewritten_question": ""})
+    result = retrieve_node({"question": "질문"})
 
     assert result["document"] == docs
     assert result["doc_scores"] == [0.77]
@@ -62,7 +62,7 @@ def test_retrieve_node_uses_rerank_when_bm25_and_reranker_given():
     retrieve_node, _, _, _ = make_nodes(
         store, None, None, None, bm25=bm25, bm25_docs=bm25_docs, reranker=reranker,
     )
-    result = retrieve_node({"question": "bm25", "rewritten_question": ""})
+    result = retrieve_node({"question": "bm25"})
 
     # 리랭커 점수가 더 높은 bm25 결과가 1등으로 올라와야 한다 — dense 원래 순위와 무관하게.
     assert result["document"][0].metadata["source"] == "bm25.md"
@@ -117,10 +117,10 @@ class _ExplodingLLM:
 def test_generate_without_any_relevant_doc_answers_without_calling_llm():
     """재검색까지 실패해 근거가 0개면 빈 컨텍스트로 LLM을 부르지 않고 고정 문구로 답한다
     (빈 컨텍스트 호출은 비용·지연 낭비이고 '자료에 없음' 지시를 어기면 환각이 된다)."""
-    from app.rag.nodes import NO_CONTEXT_ANSWER
+    from app.rag.prompts import NO_CONTEXT_ANSWER
 
-    _, generate_node, _, _ = make_nodes(None, None, None, _ExplodingLLM())
+    _, generate_node, _, _ = make_nodes(None, None, _ExplodingLLM(), None)
 
-    result = generate_node({"question": "풀링이 뭐야?", "document": [], "is_relevant": False})
+    result = generate_node({"question": "풀링이 뭐야?", "document": []})
 
     assert result == {"answer": NO_CONTEXT_ANSWER, "sources": []}

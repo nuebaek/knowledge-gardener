@@ -10,18 +10,17 @@ from app.core.paths import CHECKPOINTS_DB
 from app.core.telemetry import instrument_node
 from app.rag.state import GraphState, StudySessionState
 from app.rag.chain import (
-    build_embeddings, build_llm, search_excerpt, build_reranker,
+    build_embeddings, build_llm, has_hangul, search_excerpt, build_reranker,
 )
 from app.rag.nodes import make_nodes, make_qa_node, make_study_node
-from app.rag.prompts import PROMPT, REWRITE_PROMPT
+from app.rag.prompts import PROMPT
 
 
 def route_after_grade(state: GraphState):
-    if state.get("is_relevant", True):
+    """못 찾은 한국어 질문만 영어로 옮겨 한 번 더 찾는다. 이미 옮겨서 찾았으면 거기서 끝낸다."""
+    if state["is_relevant"] or state.get("english_question") or not has_hangul(state["question"]):
         return "generate"
-    if state.get("retry_count", 0) >= 2:
-        return "generate"
-    return "rewrite_query"
+    return "translate"
 
 
 def route_start(state: StudySessionState, config):
@@ -66,11 +65,10 @@ def build_rag_graph(user_id: int = DEFAULT_USER_ID):
     # 활성이 된 리비전이 없는 경우. 그때는 검색기 없이 그래프를 만들고 인출은 근거 0건으로
     # 답한다. 여기서 터뜨리면 그 사용자는 질문은 물론 자료를 올릴 화면조차 못 본다.
     revision = index.open_active(user_id, embeddings)
-    llm = build_llm()
     reranker = build_reranker()
 
-    retrieve_node, generate_node, grade_docs_node, rewrite_query_node = make_nodes(
-        revision.vectorstore if revision else None, PROMPT, REWRITE_PROMPT, llm,
+    retrieve_node, generate_node, grade_docs_node, translate_node = make_nodes(
+        revision.vectorstore if revision else None, PROMPT, build_llm(), build_llm(reasoning=False),
         bm25=revision.bm25 if revision else None,
         bm25_docs=revision.docs if revision else [],
         reranker=reranker,
@@ -81,15 +79,11 @@ def build_rag_graph(user_id: int = DEFAULT_USER_ID):
     graph.add_node("retrieve", instrument_node("retrieve", retrieve_node))
     graph.add_node("generate", instrument_node("generate", generate_node))
     graph.add_node("grade_docs", instrument_node("grade_docs", grade_docs_node))
-    graph.add_node("rewrite_query", instrument_node("rewrite_query", rewrite_query_node))
+    graph.add_node("translate", instrument_node("translate", translate_node))
     graph.add_edge(START, "retrieve")
     graph.add_edge("retrieve", "grade_docs")
-    graph.add_conditional_edges(
-        "grade_docs",
-        route_after_grade,
-        {"generate": "generate", "rewrite_query": "rewrite_query"},
-    )
-    graph.add_edge("rewrite_query", "retrieve")
+    graph.add_conditional_edges("grade_docs", route_after_grade, ["generate", "translate"])
+    graph.add_edge("translate", "retrieve")
     graph.add_edge("generate", END)
 
     return graph.compile()
