@@ -66,7 +66,35 @@ async def _rejudge(job: dict) -> None:
                 attempt_id, result.outcome, result.passed)
 
 
-HANDLERS: dict[str, Handler] = {"rejudge": _rejudge}
+# 재색인 요청 횟수. 재색인이 도는 중에 자료가 또 바뀌면 enqueue는 dedup으로 무시되므로,
+# 핸들러가 끝나기 전에 이 값이 달라졌는지 보고 한 번 더 돈다.
+_reindex_requests = 0
+
+
+def request_reindex(user_id: int) -> None:
+    """자료를 넣거나 지운 뒤 부른다. 연달아 불러도 큐에는 하나만 쌓인다."""
+    global _reindex_requests
+    _reindex_requests += 1
+    enqueue(user_id, "reindex", dedup_key=f"reindex:{user_id}", priority=5)
+
+
+async def _reindex(job: dict) -> None:
+    """활성 색인을 지금 자료에 맞춘다. 두 번 돌아도 안전하다(매번 새 리비전을 처음부터 만든다)."""
+    from app.core import index
+    from app.rag.chain import build_embeddings  # 임베딩 모델을 큐 기동 때 안 올리려고 지연 import
+
+    user_id = job["user_id"]
+    while True:
+        seen = _reindex_requests
+        await asyncio.to_thread(index.build_revision, user_id, build_embeddings())
+        if seen == _reindex_requests:
+            break
+    if catalog.pending_reindex(user_id):
+        # 리비전 검증에 걸려 이전 색인이 그대로 활성이다 — 실패로 남겨 재시도하게 한다
+        raise RuntimeError("재색인 검증 실패: 색인에 반영되지 않은 자료가 있다")
+
+
+HANDLERS: dict[str, Handler] = {"rejudge": _rejudge, "reindex": _reindex}
 
 
 def enqueue(

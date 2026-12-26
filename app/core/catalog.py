@@ -179,6 +179,27 @@ def get_document(user_id: int, source_path: str) -> sqlite3.Row | None:
         ).fetchone()
 
 
+def set_origin(user_id: int, source_path: str, *, origin_url: str | None, original_name: str,
+               raw_path: str, raw_sha256: str) -> None:
+    """앱에서 넣은 자료의 출처를 남긴다. upsert_document 뒤에 부른다."""
+    with _connect() as conn:
+        conn.execute(
+            "UPDATE documents SET origin_url = ?, original_name = ?, raw_path = ?, raw_sha256 = ?"
+            " WHERE user_id = ? AND source_path = ?",
+            (origin_url, original_name, raw_path, raw_sha256, user_id, source_path),
+        )
+
+
+def find_by(user_id: int, column: str, value: str) -> sqlite3.Row | None:
+    """origin_url · raw_sha256 · content_hash로 이미 있는 자료를 찾는다(중복 검사)."""
+    if column not in ("origin_url", "raw_sha256", "content_hash"):
+        raise ValueError(column)
+    with _connect() as conn:
+        return conn.execute(
+            f"SELECT * FROM documents WHERE user_id = ? AND {column} = ? LIMIT 1", (user_id, value)
+        ).fetchone()
+
+
 def prune_missing(user_id: int) -> list[str]:
     stale = [
         row["source_path"] for row in list_documents(user_id)

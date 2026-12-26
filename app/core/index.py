@@ -9,6 +9,7 @@
 계속 활성이라 검색은 멈추지 않는다.
 """
 import logging
+import uuid
 from datetime import datetime, timezone
 
 from langchain_chroma import Chroma
@@ -64,13 +65,14 @@ def _next_rev(user_id: int) -> int:
     return row["rev"]
 
 
-def _verify(user_id: int, rev: int, chunks: list) -> str | None:
+def _verify(user_id: int, rev: int, chunks: list, rows: list) -> str | None:
     """새 리비전이 카탈로그와 맞는지 본다. 어긋나면 그 이유, 맞으면 None.
 
+    비교 대상은 색인을 만들기 시작할 때 읽은 자료 목록(rows)이다. 지금의 카탈로그와 비교하면
+    만드는 중에 자료가 새로 들어온 경우를 "색인에 빠졌다"로 잘못 실패시킨다.
     자료 수 · 내용 해시 · 청크 수를 셋 다 본다. 청크 메타데이터의 해시까지 보는 이유:
     자료 수만 맞춰도 "파일이 바뀌는 중에 읽어서 옛 내용이 들어간" 경우를 못 잡는다.
     """
-    rows = catalog.list_documents(user_id)
     expected = {(r["source_path"], r["content_hash"]) for r in rows}
     indexed = {(c.metadata.get("source"), c.metadata.get("content_hash")) for c in chunks}
     # 본문이 없어 청크가 0개인 자료는 색인에 안 남는다 — 카탈로그에만 있는 건 정상.
@@ -90,12 +92,42 @@ def _verify(user_id: int, rev: int, chunks: list) -> str | None:
     return None
 
 
+def _model_name(embeddings) -> str:
+    return getattr(embeddings, "model_name", None) or type(embeddings).__name__
+
+
+def _chunk_key(chunk) -> tuple:
+    meta = chunk.metadata
+    return (meta.get("source"), meta.get("content_hash"), chunk.page_content)
+
+
+def _previous_vectors(user_id: int, model_name: str) -> dict[tuple, list[float]]:
+    """활성 리비전에 이미 저장된 청크의 벡터. 같은 자료 · 같은 내용 해시 · 같은 청크 글이면 같은
+    모델이 낸 벡터는 같으므로 다시 임베딩하지 않는다. 임베딩이 색인 시간의 거의 전부라서, 자료
+    하나를 넣을 때 전체를 다시 임베딩하면 코퍼스가 커질수록 기다림이 늘어난다(문서 29건 · 청크
+    926개에서 97초 실측). 모델이 바뀌었거나 이전 컬렉션에 모델 표시가 없으면 아무것도 재사용하지 않는다.
+    """
+    rev = active_revision(user_id)
+    if rev is None:
+        return {}
+    try:
+        stored = build_chroma_client().get_collection(collection_name(user_id, rev))
+    except Exception:
+        return {}
+    if (stored.metadata or {}).get("embed_model") != model_name:
+        return {}
+    got = stored.get(include=["embeddings", "documents", "metadatas"])
+    return {
+        (meta.get("source"), meta.get("content_hash"), text): [float(x) for x in vec]
+        for text, meta, vec in zip(got["documents"], got["metadatas"], got["embeddings"])
+    }
+
+
 def build_revision(user_id: int, embeddings) -> int | None:
     """새 리비전을 만들고, 카탈로그와 맞으면 활성 포인터를 옮긴다. 활성 리비전 번호를 돌려준다.
 
-    ponytail: 리비전은 통째로 다시 만든다(바뀐 자료만 갈아끼우지 않는다). 리비전이
-    불변이어야 교체가 원자적이기 때문이고, 지금 코퍼스 크기에서는 전체 재임베딩이
-    몇 초다. 자료가 수천 건으로 늘면 바뀐 자료만 이전 리비전에서 복사해 오는 쪽으로.
+    리비전은 통째로 새로 만든다(교체가 원자적이려면 불변이어야 한다). 다만 바뀌지 않은 청크의
+    벡터는 이전 리비전에서 가져와 임베딩은 새 청크만 한다 — `_previous_vectors`.
     """
     rev = _next_rev(user_id)
     now = datetime.now(timezone.utc).isoformat()
@@ -112,12 +144,24 @@ def build_revision(user_id: int, embeddings) -> int | None:
     name = collection_name(user_id, rev)
     if name in {c.name for c in client.list_collections()}:
         client.delete_collection(name)
-    client.create_collection(name)
+    model_name = _model_name(embeddings)
+    previous = _previous_vectors(user_id, model_name)
+    reused = [(c, previous[key]) for c in chunks if (key := _chunk_key(c)) in previous]
+    fresh = [c for c in chunks if _chunk_key(c) not in previous]
+    collection = client.create_collection(name, metadata={"embed_model": model_name})
+    if reused:
+        collection.add(
+            ids=[str(uuid.uuid4()) for _ in reused],
+            embeddings=[vec for _, vec in reused],
+            documents=[c.page_content for c, _ in reused],
+            metadatas=[c.metadata for c, _ in reused],
+        )
     vectorstore = Chroma(client=client, collection_name=name, embedding_function=embeddings)
-    if chunks:
-        vectorstore.add_documents(chunks)
+    if fresh:
+        vectorstore.add_documents(fresh)
+    logger.info("리비전 %s 청크 %d개 — 이전 색인에서 재사용 %d, 새로 임베딩 %d", name, len(chunks), len(reused), len(fresh))
 
-    problem = _verify(user_id, rev, chunks)
+    problem = _verify(user_id, rev, chunks, rows)
     if problem is not None:
         # 이전 리비전이 그대로 활성이다 — 검색은 멈추지 않고, 실패만 행에 남는다.
         with catalog._connect() as conn:
@@ -145,9 +189,24 @@ def build_revision(user_id: int, embeddings) -> int | None:
         )
     for row in rows:
         catalog.mark_indexed(user_id, row["source_path"])
+    _drop_old_revisions(user_id, keep_from=rev - 1)
     logger.info("리비전 %s 활성화 — 자료 %d건, 청크 %d개", name, len(rows), len(chunks))
     _open_cache.pop((user_id, rev), None)
     return rev
+
+
+def _drop_old_revisions(user_id: int, keep_from: int) -> None:
+    """활성 리비전과 바로 앞 리비전만 남긴다. 자료를 앱에서 넣게 되면 재색인이 잦아지는데,
+    물러난 컬렉션을 안 지우면 그때마다 디스크와 열린 캐시가 쌓인다. 앞 리비전을 남기는 이유는
+    교체 직전에 그걸 열어 둔 요청이 있을 수 있어서다."""
+    client = build_chroma_client()
+    prefix = f"u{user_id}_r"
+    for coll in client.list_collections():
+        name = getattr(coll, "name", coll)
+        if name.startswith(prefix) and name[len(prefix):].isdigit() and int(name[len(prefix):]) < keep_from:
+            client.delete_collection(name)
+    for key in [k for k in _open_cache if k[0] == user_id and k[1] < keep_from]:
+        _open_cache.pop(key, None)
 
 
 def ensure_revision(user_id: int, embeddings) -> int | None:

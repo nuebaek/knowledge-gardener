@@ -100,6 +100,15 @@ def _note_summaries(doc_type: str | None) -> list[DocumentSummary]:
     ]
 
 
+def _origin(row) -> dict:
+    return {
+        "origin_url": row["origin_url"],
+        "original_name": row["original_name"],
+        "uploaded": bool(row["raw_path"]),
+        "indexed": row["indexed_at"] is not None,
+    }
+
+
 def _to_summary(row) -> DocumentSummary | None:
     path = PROJECT_ROOT / row["source_path"]
     if not path.exists():
@@ -114,6 +123,7 @@ def _to_summary(row) -> DocumentSummary | None:
         doc_type=row["doc_type"],
         tags=row["tags"].split(",") if row["tags"] else [],
         frontmatter=_parse_frontmatter(raw),
+        **_origin(row),
     )
 
 
@@ -158,6 +168,7 @@ def get_document(doc_id: str) -> DocumentDetail:
         doc_type=row["doc_type"],
         tags=catalog.list_tags(doc_id),
         frontmatter=_parse_frontmatter(raw),
+        **_origin(row),
     )
 
 

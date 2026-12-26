@@ -93,9 +93,15 @@ def study_turn(llm, topic, next_topic, message, conversation, explanation=None, 
 
 @lru_cache(maxsize=1)
 def build_embeddings(model_name: str | None = None):
+    """같은 모델은 프로세스에서 한 번만 올린다. 재색인이 서버 안에서 돌게 되면서, 호출마다
+    모델을 새로 올리면 검색용 · 색인용이 따로 메모리를 차지해 피크가 두 배가 된다."""
+    return _embeddings_for(model_name or EMBED_MODEL)
+
+
+@functools.cache
+def _embeddings_for(name: str):
     from langchain_huggingface import HuggingFaceEmbeddings
 
-    name = model_name or EMBED_MODEL
     model_kwargs = {
         "device": "cuda" if os.getenv("USE_CUDA", "false").lower() == "true" else "cpu",
         "model_kwargs": {"use_safetensors": True},

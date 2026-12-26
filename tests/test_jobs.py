@@ -103,8 +103,8 @@ def test_실패는_last_error를_남기고_정해진_횟수만_재시도한다(q
     assert asyncio.run(jobs.run_once()) is False
 
 
-def test_등록된_kind는_rejudge_하나뿐(queue):
-    assert set(jobs.HANDLERS) == {"rejudge"}
+def test_등록된_kind는_rejudge와_reindex뿐(queue):
+    assert set(jobs.HANDLERS) == {"rejudge", "reindex"}
 
 
 def test_핸들러_없는_kind는_바로_failed(queue):
