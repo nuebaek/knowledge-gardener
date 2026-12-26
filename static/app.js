@@ -14,6 +14,35 @@ marked.setOptions({ breaks: true, gfm: true });
 const THREAD_KEY = "kaia:thread_id";
 let docChatHistory = [];
 
+// 모드는 사용자가 입구 버튼으로 고른다 — 서버도 화면도 추측하지 않는다.
+let mode = null;            // "qa" | "recall"
+let lastQuestion = "";      // 질의응답 답 끝의 "내 말로 설명해보기"가 쓰는 마지막 질문
+let inSession = false;
+const sessionBar = document.getElementById("session-bar");
+const sessionBarLabel = document.getElementById("session-bar-label");
+const entrances = document.getElementById("entrances");
+const MODE_PLACEHOLDER = { recall: "오늘 RoPE 배웠어 — 뭘 공부했는지 말해줘", qa: "자료에 대해 질문하기" };
+
+function setMode(next) {
+  mode = next;
+  input.placeholder = MODE_PLACEHOLDER[next] || input.placeholder;
+  input.focus();
+}
+
+function renderSession(session) {
+  inSession = Boolean(session);
+  sessionBar.hidden = !inSession;
+  // 세션 중에는 입구를 숨긴다 — 남는 건 새 채팅 버튼뿐
+  entrances.hidden = inSession;
+  if (inSession) {
+    examples.hidden = true;
+    sessionBarLabel.textContent = `🌱 세션 중 · ${session.topic} (${session.index}/${session.total})`;
+    input.placeholder = "내 말로 설명해보세요";
+  } else if (mode) {
+    input.placeholder = MODE_PLACEHOLDER[mode];
+  }
+}
+
 function randomId() {
   if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
   const bytes = crypto.getRandomValues(new Uint8Array(16));
@@ -234,7 +263,7 @@ async function loadCorpus() {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "chip-example";
-      btn.textContent = `${topic}에 대해 설명해줘`;
+      btn.textContent = `오늘 ${topic} 배웠어`;
       examples.appendChild(btn);
     });
     if (topics.length > 0) examples.hidden = false;
@@ -1165,7 +1194,24 @@ function addTopicConfirmTurn(data) {
   announcer.textContent = `오늘 학습한 주제 ${topics.length}개를 찾았습니다. 세션에 포함할 항목을 확인해주세요.`;
 }
 
-function addAgentTurn(data) {
+function addButtons(content, buttons) {
+  const row = document.createElement("div");
+  row.className = "examples turn-actions";
+  buttons.forEach(([label, onClick]) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "chip-example";
+    btn.textContent = label;
+    btn.addEventListener("click", () => {
+      if (!isPending) onClick();
+    });
+    row.appendChild(btn);
+  });
+  content.appendChild(row);
+}
+
+function addAgentTurn(data, sentText = "") {
+  renderSession(data.session);
   if (data.awaiting_topic_confirm) {
     addTopicConfirmTurn(data);
     return;
@@ -1180,45 +1226,28 @@ function addAgentTurn(data) {
       })
       .catch(() => {});
   }
-  const hasAnswer = Array.isArray(data.tools_used) && data.tools_used.includes("answer_question");
-  const hasMindmap = Boolean(data.mindmap_plaintext);
-  const kind = hasMindmap ? "mindmap" : hasFiled ? "filed" : hasAnswer ? "answer" : "plain";
+  const hasAnswer = data.kind === "answer";
+  const isReport = data.kind === "report";
+  const kind = isReport ? "filed" : hasAnswer ? "answer" : "plain";
 
   const turn = createTurn(kind);
   const content = turn.querySelector(".turn-content");
 
-  if (hasMindmap) {
-    content.innerHTML = `
-      <p class="turn-label">mindmap</p>
-      <div class="mindmap-mount"></div>
-    `;
-    const mount = content.querySelector(".mindmap-mount");
-    // render is async, so scroll again once it's actually mounted
-    window.renderMindmapInto(mount, data.mindmap_plaintext).then(scrollToBottom);
-  } else if (hasFiled) {
-    const stack = document.createElement("div");
-    stack.className = "filed-stack";
+  if (isReport) {
+    content.innerHTML = `<p class="turn-label">report</p><div class="agent-text"></div>`;
+    renderMarkdownInto(content.querySelector(".agent-text"), data.answer);
     filedDocs.forEach((doc) => {
       const tab = document.createElement("div");
       tab.className = "filed-tab";
       tab.innerHTML = `<span class="filed-type"></span><span class="filed-name"></span>`;
       tab.querySelector(".filed-type").textContent = DOC_TYPE_LABELS[doc.type] || doc.type;
       tab.querySelector(".filed-name").textContent = doc.file_name;
-      stack.appendChild(tab);
+      content.appendChild(tab);
     });
-
-    content.innerHTML = `<p class="turn-label">filed</p>`;
-    content.appendChild(stack);
-    const note = document.createElement("p");
-    note.className = "agent-note";
-    note.textContent = data.answer;
-    content.appendChild(note);
-    if (filedDocs.some((doc) => doc.type === "dailynote")) {
-      const tip = document.createElement("p");
-      tip.className = "agent-note agent-note-tip";
-      tip.textContent = "💡 오늘 배운 것들, 마인드맵으로도 볼 수 있어요.";
-      content.appendChild(tip);
-    }
+    const next = [["마인드맵 보기", () => showMindmap(content)]];
+    next.push(...(data.noted || []).map((c) => [`${c} 물어보기`, () => askNoted(c)]));
+    next.push(["다른 주제 이어서", () => setMode("recall")]);
+    addButtons(content, next);
   } else if (hasAnswer) {
     content.innerHTML = `
       <p class="turn-label is-answer">answer</p>
@@ -1242,12 +1271,16 @@ function addAgentTurn(data) {
       });
       content.appendChild(list);
     }
+    addButtons(content, [["이거 내 말로 설명해보기", explainThis]]);
   } else {
     content.innerHTML = `
       <p class="turn-label">gardener</p>
       <div class="agent-text"></div>
     `;
     renderMarkdownInto(content.querySelector(".agent-text"), data.answer);
+    if (data.held) {   // 질문으로 본 말을 사용자가 답으로 보내고 싶을 때
+      addButtons(content, [["답으로 채점하기", () => requestReply(sentText, null, { action: "answer" })]]);
+    }
   }
 
   const recall = data.recall || [];
@@ -1282,7 +1315,7 @@ let isPending = false;
 
 // doesn't add the user turn itself — caller must already have it on screen
 // (typed, or a retry) so retries don't duplicate the bubble
-async function requestReply(message, selectedTopics) {
+async function requestReply(message, selectedTopics, extra = {}) {
   if (isPending) return;
   isPending = true;
   submitBtn.disabled = true;
@@ -1291,7 +1324,7 @@ async function requestReply(message, selectedTopics) {
   announcer.textContent = "에이전트가 생각하는 중입니다.";
 
   try {
-    const body = { message, thread_id: threadId };
+    const body = { message, thread_id: threadId, mode, ...extra };
     if (selectedTopics) body.selected_topics = selectedTopics;
     const res = await fetch("/converse", {
       method: "POST",
@@ -1303,7 +1336,7 @@ async function requestReply(message, selectedTopics) {
 
     if (res.ok) {
       const data = await res.json();
-      addAgentTurn(data);
+      addAgentTurn(data, message);
     } else {
       addErrorTurn("응답 생성에 실패했습니다. 잠시 후 다시 시도하세요.", message);
     }
@@ -1318,9 +1351,67 @@ async function requestReply(message, selectedTopics) {
 
 function sendMessage(message) {
   if (isPending) return;
+  if (!mode) {
+    announcer.textContent = "먼저 입구를 골라주세요.";
+    return;
+  }
+  if (mode === "qa") lastQuestion = message;
   addUserTurn(message);
   requestReply(message);
 }
+
+// 세션 버튼 — 입력창의 말이 아니라 요청의 명시적 action으로 보낸다
+function sendAction(action, label) {
+  if (isPending) return;
+  addUserTurn(label);
+  requestReply(label, null, { action });
+}
+
+function explainThis() {
+  if (isPending) return;
+  mode = "recall";
+  addUserTurn("이거 내 말로 설명해볼게");
+  requestReply("이거 내 말로 설명해볼게", null, { action: "explain_this", topic: lastQuestion });
+}
+
+// 리포트 뒤 마인드맵 — 서버가 그 리포트로 기존 마인드맵 함수를 부른다
+async function showMindmap(content) {
+  if (isPending) return;
+  isPending = true;
+  try {
+    const res = await fetch("/converse", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: "마인드맵 보기", thread_id: threadId, mode, action: "mindmap" }),
+    });
+    if (!res.ok) throw new Error(res.status);
+    const data = await res.json();
+    const mount = document.createElement("div");
+    mount.className = "mindmap-mount";
+    content.appendChild(mount);
+    await window.renderMindmapInto(mount, data.mindmap_plaintext);
+    scrollToBottom();
+  } catch (err) {
+    announcer.textContent = "마인드맵을 만들지 못했어요.";
+  } finally {
+    isPending = false;
+  }
+}
+
+function askNoted(concept) {
+  mode = "qa";
+  sendMessage(`${concept} 뭐야?`);
+}
+
+sessionBar.addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-action]");
+  if (btn) sendAction(btn.dataset.action, btn.textContent);
+});
+
+entrances.addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-mode]");
+  if (btn) setMode(btn.dataset.mode);
+});
 
 function autoResizeInput() {
   input.style.height = "auto";
@@ -1331,6 +1422,10 @@ composer.addEventListener("submit", (e) => {
   e.preventDefault();
   const message = input.value.trim();
   if (!message || isPending) return;
+  if (!mode) {
+    announcer.textContent = "먼저 입구를 골라주세요.";
+    return;
+  }
   input.value = "";
   submitBtn.disabled = true;
   autoResizeInput();
@@ -1355,6 +1450,7 @@ input.addEventListener("keydown", (e) => {
 examples.addEventListener("click", (e) => {
   const btn = e.target.closest(".chip-example");
   if (!btn || isPending) return;
+  setMode("recall");   // 예시 칩은 회고형이다 — 회고 입구
   sendMessage(btn.textContent);
 });
 
@@ -1372,6 +1468,11 @@ function resetChat() {
 
   threadId = randomId();
   localStorage.setItem(THREAD_KEY, threadId);
+
+  mode = null;
+  lastQuestion = "";
+  input.placeholder = "위에서 입구를 골라주세요";
+  renderSession(null);
 
   input.value = "";
   autoResizeInput();

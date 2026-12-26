@@ -2,9 +2,7 @@ import functools
 import sqlite3
 
 from langgraph.graph import START, StateGraph, END
-from langgraph.prebuilt import tools_condition, ToolNode
 from langgraph.checkpoint.sqlite import SqliteSaver
-from langchain_core.messages import ToolMessage
 
 from app.core import index
 from app.core.catalog import DEFAULT_USER_ID
@@ -12,10 +10,10 @@ from app.core.paths import CHECKPOINTS_DB
 from app.core.telemetry import instrument_node
 from app.rag.state import GraphState, StudySessionState
 from app.rag.chain import (
-    build_embeddings, build_llm, search_excerpt, search_source_paths, build_reranker,
+    build_embeddings, build_llm, search_excerpt, build_reranker,
 )
-from app.rag.nodes import make_nodes, make_agent_node, make_study_node
-from app.rag.prompts import AGENT_SYSTEM_PROMPT, PROMPT, REWRITE_PROMPT
+from app.rag.nodes import make_nodes, make_qa_node, make_study_node
+from app.rag.prompts import PROMPT, REWRITE_PROMPT
 
 
 def route_after_grade(state: GraphState):
@@ -26,19 +24,19 @@ def route_after_grade(state: GraphState):
     return "rewrite_query"
 
 
-def check_pending(state: StudySessionState):
-    if state.get("awaiting_finalize"):
-        return "confirm_finalize"
-    if state.get("awaiting_topic_confirm"):
-        return "confirm_topics"
-    return "study" if state.get("pending") else "agent"
+def route_start(state: StudySessionState, config):
+    """어디로 갈지는 요청이 정한다 — LLM이 고르지 않는다.
 
-
-def route_after_tools(state: StudySessionState):
-    message = state["messages"][-1]
-    if state.get("pending") or (isinstance(message, ToolMessage) and message.name == "answer_question"):
-        return END
-    return "agent"
+    진행 중인 세션에서는 입력창의 말이 늘 답이다(study). 세션 밖에서는 사용자가 고른 mode를 따른다.
+    """
+    cfg = config["configurable"]
+    if cfg.get("action") == "explain_this":
+        return "begin"
+    if state.get("pending") and not state.get("awaiting_topic_confirm"):
+        return "study"
+    if cfg.get("mode") == "recall":
+        return "confirm_topics" if state.get("awaiting_topic_confirm") else "begin"
+    return "qa"
 
 
 def build_checkpointer(path=None) -> SqliteSaver:
@@ -96,44 +94,27 @@ def build_rag_graph(user_id: int = DEFAULT_USER_ID):
     return graph.compile()
 
 
-def build_agent_graph(llm=None, tools=None, checkpointer=None, search_sources=None, judge_llm=None,
-                      search_excerpt_fn=None):
-    from app.rag.tools import make_tools  # 순환 import 방지
-
-    # 구조화 출력(판정·write_daily 주제 추출)은 추론을 끈다 — 같은 결과에 지연만 수십 배.
+def build_agent_graph(llm=None, qa_graph=None, checkpointer=None, judge_llm=None, search_excerpt_fn=None):
+    # 구조화 출력(판정·주제 추출)은 추론을 끈다 — 같은 결과에 지연만 수십 배.
     # 실측(nemotron): judge 20~140s → 1~2s, 주제 추출 11.9s → 0.5s.
-    # 회상 질문은 끄면 "주말 동안 공부한"처럼 맥락을 지어내 켬 유지. agent 도구 선택도 평가 전이라 켬.
     # Sonnet(build_judge_llm)은 오프라인 벤치마크 전용, 실사용 경로엔 안 태운다.
     fast_llm = llm if llm is not None else build_llm(reasoning=False)
     judge_llm = judge_llm if judge_llm is not None else fast_llm
-    llm = llm if llm is not None else build_llm()
-    tools = tools if tools is not None else make_tools(llm=fast_llm)  # llm은 write_daily 주제 추출에만 쓰임
-    search_sources = search_sources if search_sources is not None else functools.partial(
-        search_source_paths, DEFAULT_USER_ID
-    )
-    # 2칸의 힌트와 3칸의 발췌는 학습자가 올린 자료에서만 나온다.
+    qa_graph = qa_graph if qa_graph is not None else build_rag_graph()
+    # 2칸의 힌트와 3칸의 발췌, 리포트의 자료 발췌는 학습자가 올린 자료에서만 나온다.
     find_excerpt = search_excerpt_fn if search_excerpt_fn is not None else functools.partial(
         search_excerpt, DEFAULT_USER_ID
     )
-    agent_node = make_agent_node(llm, tools, AGENT_SYSTEM_PROMPT)
-    study_node, finalize_node, confirm_finalize_node, confirm_topics_node = make_study_node(
-        judge_llm, fast_llm, search_sources, find_excerpt)
+    study_node, begin_node, confirm_topics_node = make_study_node(judge_llm, fast_llm, find_excerpt)
 
     graph = StateGraph(StudySessionState)
-    graph.add_node("agent", instrument_node("agent", agent_node))
-    graph.add_node("tools", instrument_node("tools", ToolNode(tools)))
+    graph.add_node("qa", instrument_node("qa", make_qa_node(qa_graph)))
     graph.add_node("study", instrument_node("study", study_node))
-    graph.add_node("confirm_finalize", instrument_node("confirm_finalize", confirm_finalize_node))
+    graph.add_node("begin", instrument_node("begin", begin_node))
     graph.add_node("confirm_topics", instrument_node("confirm_topics", confirm_topics_node))
 
-    graph.add_conditional_edges(START, check_pending, {
-        "agent": "agent", "study": "study",
-        "confirm_finalize": "confirm_finalize", "confirm_topics": "confirm_topics",
-    })
-    graph.add_edge("study", END)
-    graph.add_edge("confirm_finalize", END)
-    graph.add_edge("confirm_topics", END)
-    graph.add_conditional_edges("agent", tools_condition)
-    graph.add_conditional_edges("tools", route_after_tools, {END: END, "agent": "agent"})
+    graph.add_conditional_edges(START, route_start, ["qa", "study", "begin", "confirm_topics"])
+    for node in ("qa", "study", "begin", "confirm_topics"):
+        graph.add_edge(node, END)
 
     return graph.compile(checkpointer=checkpointer or build_checkpointer())

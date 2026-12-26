@@ -11,7 +11,6 @@ import pytest
 from app.core.paths import CHECKPOINTS_DB, DATA_DIR
 from app.domain.rubric import recall_question
 from app.rag.graph import build_agent_graph, build_checkpointer
-from app.rag.tools import make_tools
 from app.services.rag_service import converse, get_thread_history
 from tests.test_agent_graph import FakeLLM, _FakeQAGraph
 
@@ -19,21 +18,11 @@ from tests.test_agent_graph import FakeLLM, _FakeQAGraph
 @pytest.fixture
 def restartable(isolated_writer, tmp_path, monkeypatch):
     """체크포인트 파일 하나를 공유하는 '서버 기동' 함수."""
-    from app.writer import writer
-    from langchain_core.messages import AIMessage
-
-    class _Echo:
-        def invoke(self, messages):
-            return AIMessage("\n".join(str(m.content) for m in messages))
-
-    monkeypatch.setattr(writer, "default_llm", lambda: _Echo())
     db = tmp_path / "checkpoints.sqlite"
 
     def boot(**kwargs):
         fake = FakeLLM(**kwargs)
-        tools = make_tools(llm=fake, qa_graph=_FakeQAGraph())
-        graph = build_agent_graph(llm=fake, tools=tools, judge_llm=fake,
-                                  search_sources=lambda topic: [],
+        graph = build_agent_graph(llm=fake, qa_graph=_FakeQAGraph(), judge_llm=fake,
                                   checkpointer=build_checkpointer(db))
         return fake, graph
 
@@ -43,12 +32,11 @@ def restartable(isolated_writer, tmp_path, monkeypatch):
 def test_재시작_후_같은_스레드를_이어간다(restartable):
     db, boot = restartable
     session = dict(topics=["레이어 캐시", "bind-mount"], umbrella="Docker 배포",
-                   verdicts=["explained", "explained"],
-                   tool_plan={"오늘": ("write_daily", {})})
+                   verdicts=["explained", "explained"])
 
     _, graph = boot(**session)
-    converse(graph, "오늘 도커 공부했어. 레이어 캐시, bind-mount, 네트워크", "t-restart")
-    first = converse(graph, "이 주제로 시작", "t-restart")
+    converse(graph, "오늘 도커 공부했어. 레이어 캐시, bind-mount, 네트워크", "t-restart", mode="recall")
+    first = converse(graph, "이 주제로 시작", "t-restart", mode="recall")
     assert first.answer == recall_question("레이어 캐시")[0]
 
     # --- 여기서 서버가 죽는다. 남는 건 체크포인트 파일뿐 ---
@@ -60,7 +48,7 @@ def test_재시작_후_같은_스레드를_이어간다(restartable):
     assert history.messages[-1].content == first.answer
 
     # 그리고 끊긴 자리에서 이어진다 — 첫 주제 답을 받고 두 번째 주제로 넘어간다
-    resumed = converse(rebooted, "변경 없는 층을 재사용해서 빌드가 빨라져", "t-restart")
+    resumed = converse(rebooted, "변경 없는 층을 재사용해서 빌드가 빨라져", "t-restart", mode="recall")
     assert "bind-mount" in resumed.answer
 
     state = rebooted.get_state({"configurable": {"thread_id": "t-restart"}}).values

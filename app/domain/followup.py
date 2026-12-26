@@ -111,6 +111,21 @@ NO_MATERIAL_MESSAGE = (
     "이건 네가 올린 자료에도 없네. 내가 지어내서 알려주진 않을게 — 🌱로 남겨두고 "
     "자료를 보충한 다음에 다시 물어볼게."
 )
+# "자료에 ○○ 문장은 없어" — 물어본 차원에 맞는 문장이 자료에 없을 때. 엉뚱한 문장을 대신 보여주지 않는다.
+DIM_NOUN = {"definition": "정의", "mechanism": "원리", "application": "쓰임", "connection": "비교"}
+
+
+def no_sentence(dim: str | None) -> str:
+    return f"자료에 {DIM_NOUN[dim]} 문장은 없어." if dim in DIM_NOUN else "자료에 없음."
+
+
+def no_material_message(dim: str | None = None) -> str:
+    if dim not in DIM_NOUN:
+        return NO_MATERIAL_MESSAGE
+    return (f"{no_sentence(dim)} 내가 지어내서 알려주진 않을게 — 🌱로 남겨두고 "
+            "자료를 보충한 다음에 다시 물어볼게.")
+
+
 ACK_WITH_QUOTE = '아, 맞다 — 네가 말한 건 "{quote}"{particle}. '
 ACK_PLAIN = "아, 맞다. 내가 놓쳤네. "
 EMPTY_NUDGE = "아직 설명이 안 나왔어 — 한 문장이라도 좋아. {nudge}"
@@ -125,6 +140,7 @@ META_MARKERS = ("설명했", "설명 했", "설명한거", "설명한 거", "말
                 "방금 말", "아까 말", "했잖아", "했는데 방금", "말한건", "말한 건")
 # 포기 신호. 내용을 담은 긴 문장은 제외한다(그건 그냥 답이고 judge의 hedged가 잡는다).
 # 질문에 "아니" 한 마디만 온 것도 모른다는 뜻이다. 문장 안의 "아니"는 답의 일부라 통째로 같을 때만 본다.
+END_EXACT = frozenset("그만 그만할래 그만할게 끝 끝낼래 끝낼게 종료".split())   # 손으로 친 세션 끝내기
 GIVE_UP_EXACT = frozenset("아니 아뇨 아니요 아니오 아니야 아냐".split())
 GIVE_UP_MARKERS = ("몰라", "모르겠", "모름", "기억 안", "기억안", "패스", "넘어가", "스킵")
 # 표지를 떼고 남은 말이 이보다 길면 내용이 있는 것이다 — 메타·포기 신호가 아니라 답이다.
@@ -281,12 +297,32 @@ def _is_concept_term(token: str) -> bool:
     return len(token) >= TERM_MIN_LEN and not token.endswith(VERBAL_TAIL)
 
 
+# 질문이 겨누는 차원의 말씨. 약한 차원이 아닌 쪽 말씨가 보이면 이미 채운 걸 다시 묻는 것이다.
+DIM_ASK_CUES: dict[str, tuple[str, ...]] = {
+    "definition": ("무슨 뜻", "정확히 뭐", "뭐야", "뭔지", "의미가", "정의"),
+    "mechanism": ("왜", "원리", "이유", "어떤 식으로", "어떻게 돌", "어떻게 돼", "어떻게 되", "과정"),
+    "application": ("어디에 쓰", "어디에 써", "어디에 활용", "쓰이", "활용", "무슨 일이 생"),
+    "connection": ("다른 점", "달라", "비교", "차이", "비슷한 다른"),
+}
+
+
+def asks_other_dim(text: str, weak: Iterable[str]) -> str | None:
+    """약한 차원이 아닌 차원을 묻는 말씨가 있으면 그 차원을 돌려준다."""
+    weak = set(weak or ())
+    if not weak:
+        return None
+    for d, cues in DIM_ASK_CUES.items():
+        if d not in weak and any(c in text for c in cues):
+            return d
+    return None
+
+
 # "~인가요?/~할까요?/~세요?/~습니까?/~니까?" — 존댓말 끝맺음. 앱은 반말이라 섞이면 어색하다.
 HONORIFIC_END = re.compile(r"(?:요|세요|시나요|니까|니다)\s*\?$")
 
 
 def validate_question(text, *, allowed_text: str, asked: Iterable[str] = (),
-                      protected_text: str = "") -> str | None:
+                      protected_text: str = "", weak: Iterable[str] = ()) -> str | None:
     """통과면 None, 떨어지면 이유 문자열. 떨어진 문장은 쓰지 않고 템플릿으로 간다."""
     if not isinstance(text, str):
         return "문장이 아님"
@@ -299,6 +335,9 @@ def validate_question(text, *, allowed_text: str, asked: Iterable[str] = (),
         return "존댓말"   # 앱 말투는 반말이다
     if is_repeat(q, asked):
         return "이미 한 질문과 거의 같음"
+    other = asks_other_dim(q, weak)
+    if other:
+        return f"이미 채운 차원을 물음: {other}"
     leaked = _reveals_new_term(q, allowed_text, protected_text)
     if leaked:
         return f"새 용어 노출: {leaked}"
@@ -429,7 +468,8 @@ def _template(step: int, dim: str, *, quote: str = "", excerpt: str = "", source
             else f"{topic} 얘기를 조금 더 해보자. {FRAMES[dim]['probe']}")
 
 
-def fallback_question(step: int, dim: str, *, asked: Iterable[str] = (), **kw) -> str:
+def fallback_question(step: int, dim: str, *, asked: Iterable[str] = (),
+                      weak: Iterable[str] = (), **kw) -> str:
     """템플릿도 LLM 문장과 같은 되묻기 검사를 받는다.
 
     검사를 받지 않으면 "LLM이 되묻는 문장을 써서 탈락 → 템플릿이 또 되묻는 문장" 이
@@ -437,11 +477,11 @@ def fallback_question(step: int, dim: str, *, asked: Iterable[str] = (), **kw) -
     순서로 피하고, 그래도 다 걸리면 첫 문장을 쓴다(더 나은 수가 없다).
     """
     asked = list(asked or ())
-    other = pick_dim(DIM_ORDER, dim)
-    tries = [(step, dim), (step, other)]
+    # 같은 문장이 겹치면 다른 차원으로 돌리되, 약한 차원 안에서만 돈다(채운 차원은 다시 안 묻는다)
+    others = [d for d in DIM_ORDER if d in set(weak or ()) and d != dim] if weak else [pick_dim(DIM_ORDER, dim)]
     nxt = next_step(step)
-    if nxt is not None:
-        tries += [(nxt, dim), (nxt, other)]
+    steps = [step] + ([nxt] if nxt is not None else [])
+    tries = [(s_, d_) for s_ in steps for d_ in [dim, *others]]
     first = ""
     for s, d in tries:
         text = _template(s, d, **kw)
@@ -455,7 +495,7 @@ def fallback_question(step: int, dim: str, *, asked: Iterable[str] = (), **kw) -
 
 def build_question(step: int, dim: str, *, quote: str = "", excerpt: str = "", source: str = "",
                    learner_words: str = "", topic: str = "", asked: Iterable[str] = (),
-                   write=None, on_reject=None) -> tuple[str, str]:
+                   write=None, on_reject=None, weak: Iterable[str] = ()) -> tuple[str, str]:
     """(질문 문장, 누가 썼나). 누가 썼나 = template · llm · llm_rejected(검사 탈락 → 템플릿).
 
     3칸은 템플릿만 쓴다 — 자료 문장을 그대로 보여주는 자리라 LLM이 손댈 게 없다.
@@ -464,7 +504,7 @@ def build_question(step: int, dim: str, *, quote: str = "", excerpt: str = "", s
         return assertion_question(excerpt, source, dim), "template"
 
     allowed_extra = hint_source_text(excerpt, quote) if step == HINT_STEP else ""
-    fallback = fallback_question(step, dim, asked=asked, quote=quote, excerpt=excerpt,
+    fallback = fallback_question(step, dim, asked=asked, weak=weak, quote=quote, excerpt=excerpt,
                                  source=source, topic=topic)
 
     if write is None:
@@ -476,7 +516,7 @@ def build_question(step: int, dim: str, *, quote: str = "", excerpt: str = "", s
     except Exception as exc:
         return fallback, _rejected(f"{type(exc).__name__}: {exc}", step, dim, on_reject)
     reason = validate_question(candidate, allowed_text=allowed, asked=asked,
-                               protected_text=excerpt if step == HINT_STEP else "")
+                               protected_text=excerpt if step == HINT_STEP else "", weak=weak)
     if reason is None:
         return " ".join(candidate.split()), "llm"
     return fallback, _rejected(reason, step, dim, on_reject)
@@ -545,7 +585,7 @@ def is_pushback(text: str) -> bool:
 
 
 def classify_reply(text: str, *, shown_material: bool = False) -> str:
-    """"" (보통 답) · empty(내용 0) · meta("설명했잖아", 보여준 자료를 짚는 지적) · give_up("몰라").
+    """"" (보통 답) · empty(내용 0) · meta("설명했잖아", 보여준 자료를 짚는 지적) · give_up("몰라") · end("그만").
     판정 LLM 앞에서 돈다. shown_material: 방금 질문이 자료 발췌를 보여줬나.
 
     메타·포기로 보는 것은 **표지를 떼면 남는 말이 거의 없을 때**뿐이다. "아까 말했잖아,
@@ -560,6 +600,8 @@ def classify_reply(text: str, *, shown_material: bool = False) -> str:
         return "meta"
     if shown_material and is_pushback(raw):
         return "meta"
+    if stripped in END_EXACT:
+        return "end"
     if stripped in GIVE_UP_EXACT:
         return "give_up"
     if len(stripped) <= GIVE_UP_MAX_LEN and any(m in raw for m in GIVE_UP_MARKERS):

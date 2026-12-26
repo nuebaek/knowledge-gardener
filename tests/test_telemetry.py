@@ -8,10 +8,9 @@ from langchain_core.messages import AIMessage, HumanMessage
 from app.core import catalog, telemetry
 from app.rag import chain
 from app.rag.graph import build_agent_graph
-from app.rag.tools import make_tools
 from app.services.rag_service import converse
 
-from tests.test_agent_graph import FakeLLM, _FakeQAGraph, _FakeWriterLLM
+from tests.test_agent_graph import FakeLLM, _FakeQAGraph
 
 
 def _rows(table: str) -> list:
@@ -23,17 +22,10 @@ def _rows(table: str) -> list:
 
 @pytest.fixture
 def one_turn(isolated_writer, monkeypatch):
-    """"오늘 X 공부했어" 턴 하나. write_daily 도구 → 주제 추출 → 주제 확인 대기까지 돈다."""
-    from app.writer import writer
-
-    monkeypatch.setattr(writer, "default_llm", lambda: _FakeWriterLLM())
-    llm = FakeLLM(topics=["역전파"], umbrella="신경망", verdicts=["explained"],
-                  tool_plan={"오늘": ("write_daily", {})})
-    graph = build_agent_graph(
-        llm=llm, tools=make_tools(llm=llm, qa_graph=_FakeQAGraph()),
-        search_sources=lambda topic: [], judge_llm=llm,
-    )
-    converse(graph, "오늘 역전파 공부했어", "turn-1")
+    """"오늘 X 공부했어" 턴 하나. 주제 추출 → 주제 확인 대기까지 돈다."""
+    llm = FakeLLM(topics=["역전파"], umbrella="신경망", verdicts=["explained"])
+    graph = build_agent_graph(llm=llm, qa_graph=_FakeQAGraph(), judge_llm=llm)
+    converse(graph, "오늘 역전파 공부했어", "turn-1", mode="recall")
     return graph, llm
 
 
@@ -42,7 +34,7 @@ def test_one_turn_records_a_span_per_node(one_turn):
 
     assert spans, "노드가 돌았는데 node_spans가 비어 있다"
     assert {s["node"] for s in spans} <= {
-        "agent", "tools", "study", "confirm_finalize", "confirm_topics",
+        "qa", "begin", "study", "confirm_topics",
     }
     for span in spans:
         assert span["thread_id"] == "turn-1"
@@ -57,7 +49,7 @@ def test_one_turn_records_llm_calls_with_node_attribution(one_turn):
     assert calls, "LLM을 불렀는데 llm_calls가 비어 있다"
     for call in calls:
         assert call["thread_id"] == "turn-1"
-        assert call["node"] in {"agent", "tools", "study", "confirm_topics"}
+        assert call["node"] in {"begin", "study", "confirm_topics"}
         assert call["provider"] == "fakellm"
         assert call["model"] == "FakeLLM"
         assert call["latency_ms"] >= 0
@@ -74,13 +66,12 @@ def test_schema_ok_marks_only_structured_output_calls(one_turn):
     """
     by_node = {c["node"]: c["schema_ok"] for c in _rows("llm_calls")}
 
-    assert by_node["tools"] == 1  # write_daily의 주제 추출
-    assert by_node["agent"] is None  # 도구 선택 발화
+    assert by_node["begin"] == 1  # 회고 입력의 주제 추출
 
 
 def test_turn_ids_differ_between_turns(one_turn):
     graph, _ = one_turn
-    converse(graph, "역전파는 출력 오차를 뒤로 전파해서 가중치를 고치는 거야", "turn-1")
+    converse(graph, "역전파는 출력 오차를 뒤로 전파해서 가중치를 고치는 거야", "turn-1", mode="recall")
 
     assert len({s["turn_id"] for s in _rows("node_spans")}) == 2
 
