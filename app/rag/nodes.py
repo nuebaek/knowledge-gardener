@@ -19,8 +19,6 @@ from app.writer.writer import write_session_report
 
 logger = logging.getLogger(__name__)
 
-# 번역에 실패해 영어 자료를 찾아보지 못한 답 — 자료에 없다고 단정하지 않는다.
-ENGLISH_UNCHECKED_ANSWER = "영어 자료까지는 확인하지 못했어요."
 NO_TOPIC_MESSAGE = "정리할 학습 주제를 찾지 못했어요. 뭘 공부했는지 조금 더 말해줄래요?"
 # judge가 전부 실패한 턴 — 답은 저장됐고 판정만 뒤로 밀렸다는 걸 사용자에게 그대로 말한다.
 JUDGE_UNAVAILABLE_MESSAGE = "답은 저장했어요. 판정이 지금 안 돼서 나중에 다시 할게요."
@@ -99,12 +97,7 @@ def make_nodes(vectorstore, prompt, llm, translate_llm, bm25=None, bm25_docs=Non
     def generate_node(state: GraphState):
         if not state["document"]:
             # 재검색까지 실패해 근거가 0개 — 빈 컨텍스트로 LLM을 부르면 비용·지연만 들고 환각 위험.
-            if not has_hangul(state["question"]):
-                answer = NO_CONTEXT_ANSWER_EN
-            elif state.get("english_question"):
-                answer = NO_CONTEXT_ANSWER
-            else:
-                answer = ENGLISH_UNCHECKED_ANSWER
+            answer = NO_CONTEXT_ANSWER if has_hangul(state["question"]) else NO_CONTEXT_ANSWER_EN
             return {"answer": answer, "sources": []}
         context = "\n\n".join(d.page_content for d in state["document"])
         messages = prompt.invoke({"context": context, "question": state["question"]}).to_messages()
@@ -130,6 +123,8 @@ def make_nodes(vectorstore, prompt, llm, translate_llm, bm25=None, bm25_docs=Non
         }
 
     def translate_node(state: GraphState):
+        # 번역에 실패하면 영어 자료를 못 찾아본 것이라 "없다"고 답할 수 없다. 예외를 그대로 올리면
+        # converse가 500을 주고 화면이 오류 문구와 "다시 보내기"를 보여 준다.
         return {"english_question": to_english_question(translate_llm, state["question"])}
 
     return retrieve_node, generate_node, grade_docs_node, translate_node

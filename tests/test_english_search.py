@@ -8,12 +8,12 @@ import time
 from types import SimpleNamespace
 
 import pytest
+from fastapi import HTTPException
 from langchain_core.documents import Document
 from langchain_core.messages import AIMessage
 
 from app.core import catalog
 from app.rag import chain, graph as graph_module
-from app.rag.nodes import ENGLISH_UNCHECKED_ANSWER
 from app.rag.prompts import NO_CONTEXT_ANSWER, NO_CONTEXT_ANSWER_EN
 from app.services.rag_service import converse
 
@@ -55,7 +55,7 @@ class EnglishStore:
 
 @pytest.fixture
 def ask(monkeypatch, isolated_writer):
-    """질문들을 한 대화에서 차례로 보내고 마지막 응답을 돌려준다."""
+    """질문들을 한 대화에서 차례로 보내고 마지막 응답을 돌려준다. 500이면 HTTPException이 난다."""
     def run(*questions, translator, store=None, answer="배치 정규화는 ..."):
         answerer = answer if isinstance(answer, FakeLLM) else FakeLLM(answer)
         revision = SimpleNamespace(vectorstore=store or EnglishStore(), bm25=None, docs=[])
@@ -87,8 +87,19 @@ def _rows(table, node):
     ("What is 배치 정규화?", False),                            # 한글이 남음
     ("What is " + "very " * 30 + "long?", False),             # 짧은 질문에 120자를 넘김
     ("", False),
+    # 한 문장짜리 부탁도 받는다
+    ("Explain batch normalization.", True),
+    ("Please describe batch normalization", True),
+    ("Compare batch normalization and layer normalization.", True),
+    ("List the types of normalization.", True),
+    ("Explain batch normalization. It normalizes activations.", False),   # 부탁 뒤에 답을 붙임
+    ("Explain batch normalization.\nIt normalizes activations.", False),
+    ("Explain 배치 정규화.", False),
+    ("Explain " + "very " * 30 + "long things.", False),
+    ("Explained variance is a ratio.", False),                # 부탁이 아니라 답
+    ("List comprehension is a concise way to build a list.", False),
 ])
-def test_영어_질문_한_줄만_검색어로_받는다(text, ok):
+def test_영어_질문이나_부탁_한_문장만_검색어로_받는다(text, ok):
     assert chain.is_english_question(text, "배치 정규화") is ok
 
 
@@ -155,7 +166,7 @@ def test_없다고_답한_뒤에도_이어_묻기는_앞_질문을_붙인다(ask
     assert store.queries[2] == "드롭아웃이 뭐야? 왜 효과가 있어?"
 
 
-# ---------------- 없다는 답과 확인하지 못했다는 답 ----------------
+# ---------------- 없다는 답과 번역 실패 ----------------
 
 def test_영어로도_못_찾으면_없다고_답하고_출처와_버튼을_뺀다(ask):
     store, answerer = EnglishStore(has_answer=False), FakeLLM("불리면 안 된다")
@@ -185,20 +196,20 @@ def test_일부만_없다고_한_답은_출처를_유지한다(ask):
     (RuntimeError("429 Too Many Requests"), 1),
     ("Batch normalization normalizes activations.", 2),   # 검사에서 두 번 다 떨어짐
 ])
-def test_번역에_실패하면_자료에_없다고_단정하지_않는다(ask, monkeypatch, reply, calls):
+def test_번역에_실패하면_없다고_답하지_않고_오류로_알린다(ask, monkeypatch, reply, calls):
     backup = FakeLLM(ENGLISH)
     monkeypatch.setattr(chain, "build_exaone_fallback_llm", lambda: backup)
     store, translator = EnglishStore(), FakeLLM(reply)
 
-    res = ask("배치 정규화가 뭐야?", translator=translator, store=store)   # 예외가 올라오면 converse가 500을 던진다
+    with pytest.raises(HTTPException) as error:   # 화면은 500이면 오류 문구와 "다시 보내기"를 보여 준다
+        ask("배치 정규화가 뭐야?", translator=translator, store=store)
 
-    assert res.answer == ENGLISH_UNCHECKED_ANSWER
-    assert res.kind == "plain" and res.sources == []
+    assert error.value.status_code == 500
     assert len(translator.prompts) == calls and len(store.queries) == 1
     assert backup.prompts == []   # 예비 모델로 넘어가지 않는다
 
 
-def test_번역이_늦으면_기다리지_않고_확인하지_못했다고_답한다(ask, monkeypatch):
+def test_번역이_늦으면_기다리지_않고_오류로_알린다(ask, monkeypatch):
     class Slow(FakeLLM):
         def invoke(self, messages):
             time.sleep(1)
@@ -206,15 +217,28 @@ def test_번역이_늦으면_기다리지_않고_확인하지_못했다고_답�
 
     monkeypatch.setattr(chain, "TRANSLATE_TIMEOUT", 0.1)
 
-    res = ask("배치 정규화가 뭐야?", translator=Slow(ENGLISH))
+    with pytest.raises(HTTPException) as error:
+        ask("배치 정규화가 뭐야?", translator=Slow(ENGLISH))
 
-    assert res.answer == ENGLISH_UNCHECKED_ANSWER
+    assert error.value.status_code == 500
     (span,) = _rows("node_spans", "translate")
     assert span["latency_ms"] < 1000
     # 포기한 호출이 다음 테스트의 DB에 기록하지 않게 끝날 때까지 기다린다
     for thread in threading.enumerate():
         if thread.name == "llm-deadline":
             thread.join()
+
+
+def test_다시_보내면_앞_질문을_붙이지_않고_원래_질문으로_찾는다(ask):
+    """실패한 질문도 대화에는 남는다. 다시 보낸 같은 질문에 그것이 붙으면 같은 말로 두 번 찾게 된다."""
+    store = EnglishStore()
+    with pytest.raises(HTTPException):
+        ask("배치 정규화 설명해줘", translator=FakeLLM(RuntimeError("번역 모델 오류")), store=store)
+
+    res = ask("배치 정규화 설명해줘", translator=FakeLLM(ENGLISH), store=store)   # 같은 대화(t1)에 다시 보낸다
+
+    assert store.queries == ["배치 정규화 설명해줘", "배치 정규화 설명해줘", ENGLISH]
+    assert res.sources == [SOURCE]
 
 
 # ---------------- 기록 ----------------

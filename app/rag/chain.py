@@ -362,14 +362,24 @@ def has_hangul(text: str) -> bool:
     return re.search("[가-힣]", text) is not None
 
 
+# "설명해줘"를 질문이 아니라 부탁으로 옮긴 것. "List"는 답도 이 낱말로 시작할 수 있어서
+# ("List comprehension is ...") the가 이어질 때만 받는다.
+_REQUEST = re.compile(r"(please )?(explain|describe|define|summarize|compare|tell me|list the)\b", re.IGNORECASE)
+
+
 def is_english_question(text: str, source: str) -> bool:
-    """번역 결과를 검색어로 써도 되나. 모델이 질문에 답해 버리거나 설명을 붙인 출력을 거른다."""
-    return (text.endswith("?") and "\n" not in text and not has_hangul(text)
+    """번역 결과를 검색어로 써도 되나. 모델이 질문에 답해 버리거나 설명을 붙인 출력을 거른다.
+
+    물음표로 끝나는 질문과, "Explain X."처럼 한 문장짜리 부탁을 받는다.
+    """
+    is_question = text.endswith("?")
+    is_request = _REQUEST.match(text) is not None and re.search(r"[.!?]\s", text) is None
+    return ((is_question or is_request) and "\n" not in text and not has_hangul(text)
             and len(text) <= max(120, 4 * len(source)))
 
 
-def to_english_question(llm, question: str) -> str | None:
-    """한국어 질문·부탁·낱말을 영어 질문 한 줄로 옮긴다. 못 옮기면 None — 예외를 올리지 않는다.
+def to_english_question(llm, question: str) -> str:
+    """한국어 질문·부탁·낱말을 영어 질문 한 줄로 옮긴다. 못 옮기거나 늦으면 예외를 올린다.
 
     검사에서 떨어지면 한 번만 다시 시킨다. 사용자가 답을 기다리는 중이라 느린 예비 모델로는
     넘어가지 않는다(fallback=[]). llm은 추론을 끈 모델을 넘긴다.
@@ -382,13 +392,9 @@ def to_english_question(llm, question: str) -> str | None:
             english = translator.invoke(messages).content.strip()
             if is_english_question(english, question):
                 return english
-        return None
+        raise ValueError("번역이 두 번 다 검사에서 떨어졌다")
 
-    try:
-        return call_with_deadline(translate, TRANSLATE_TIMEOUT)
-    except Exception as exc:
-        logger.warning("영어 질문으로 옮기지 못했다: %s", type(exc).__name__)
-        return None
+    return call_with_deadline(translate, TRANSLATE_TIMEOUT)
 
 
 def _provider() -> str:

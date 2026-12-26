@@ -121,6 +121,6 @@ def test_generate_without_any_relevant_doc_answers_without_calling_llm():
 
     _, generate_node, _, _ = make_nodes(None, None, _ExplodingLLM(), None)
 
-    result = generate_node({"question": "풀링이 뭐야?", "english_question": "What is pooling?", "document": []})
+    result = generate_node({"question": "풀링이 뭐야?", "document": []})
 
     assert result == {"answer": NO_CONTEXT_ANSWER, "sources": []}

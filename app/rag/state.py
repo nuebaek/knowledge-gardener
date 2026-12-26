@@ -11,7 +11,7 @@ class GraphState(TypedDict):
     sources: list[str]
     doc_scores: list[float]
     is_relevant: bool
-    english_question: str | None  # 못 찾은 한국어 질문을 옮긴 영어 질문. 번역에 실패하면 None
+    english_question: str  # 못 찾은 한국어 질문을 옮긴 영어 질문. 옮긴 적이 없으면 키가 없다
 
 
 def append_records(left, right):

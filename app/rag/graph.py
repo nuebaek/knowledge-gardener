@@ -23,10 +23,6 @@ def route_after_grade(state: GraphState):
     return "translate"
 
 
-def route_after_translate(state: GraphState):
-    return "retrieve" if state["english_question"] else "generate"
-
-
 def route_start(state: StudySessionState, config):
     """어디로 갈지는 요청이 정한다 — LLM이 고르지 않는다.
 
@@ -87,7 +83,7 @@ def build_rag_graph(user_id: int = DEFAULT_USER_ID):
     graph.add_edge(START, "retrieve")
     graph.add_edge("retrieve", "grade_docs")
     graph.add_conditional_edges("grade_docs", route_after_grade, ["generate", "translate"])
-    graph.add_conditional_edges("translate", route_after_translate, ["retrieve", "generate"])
+    graph.add_edge("translate", "retrieve")
     graph.add_edge("generate", END)
 
     return graph.compile()
